@@ -1,0 +1,13 @@
+# k6 output
+reports/
+allure-results/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo

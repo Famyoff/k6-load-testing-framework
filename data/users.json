@@ -1,0 +1,7 @@
+[
+  { "username": "loadtest_user_01", "password": "changeme" },
+  { "username": "loadtest_user_02", "password": "changeme" },
+  { "username": "loadtest_user_03", "password": "changeme" },
+  { "username": "loadtest_user_04", "password": "changeme" },
+  { "username": "loadtest_user_05", "password": "changeme" }
+]

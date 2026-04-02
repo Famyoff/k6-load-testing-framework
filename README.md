@@ -1,0 +1,212 @@
+# k6 Load Testing Framework
+
+Универсальный фреймворк для нагрузочного тестирования проектов Газпрома на базе [k6](https://k6.io/).
+
+> **k6 framework v1 поддерживает только HTTP/1.1 и HTTP/2. gRPC и WebSocket — out of scope.**
+
+## Quick Start
+
+Первый тест за 5 минут:
+
+```bash
+# 1. Клонируй репозиторий
+git clone <repo-url> && cd k6-framework
+
+# 2. Размести k6-reporter bundle (см. reporter/README.md)
+
+# 3. Запусти smoke-тест
+k6 run --env ENV=dev tests/example-simple.test.js
+
+# 4. Посмотри HTML-отчёт в reports/
+```
+
+## Структура проекта
+
+```
+k6-framework/
+├── config/
+│   ├── environments.js      — окружения (dev/test) + __ENV перезапись
+│   └── profiles.js          — 6 профилей нагрузки
+├── tests/
+│   ├── example-simple.test.js   — минимальный пример (без авторизации)
+│   ├── example-auth.test.js     — полный пример (с авторизацией)
+│   └── domain/                  — вложенность по доменам (при необходимости)
+│       └── endpoint.test.js
+├── utils/
+│   ├── check-response.js    — проверка HTTP-ответа через k6 check()
+│   ├── debug-log.js         — логирование при DEBUG=true
+│   ├── healthcheck.js       — проверка доступности перед тестом
+│   ├── handle-summary.js    — HTML-отчёт + Allure результаты
+│   ├── base-headers.js      — базовые HTTP-заголовки
+│   └── auth-store.js        — управление сессиями (опциональный)
+├── data/
+│   └── users.json           — тестовые данные (SharedArray)
+├── reporter/
+│   └── k6-reporter.bundle.js   — HTML-репортер (предсобранный)
+├── reports/                 — сгенерированные HTML-отчёты
+├── allure-results/          — результаты для ТестОпс (генерируются автоматически)
+└── README.md
+```
+
+## Профили нагрузки
+
+Фреймворк включает 6 базовых профилей. Выбор через `--env PROFILE=<name>`:
+
+| Профиль | Назначение | CLI-перезапись VUS/DURATION |
+|---------|-----------|:--------------------------:|
+| `smoke` | Быстрая проверка работоспособности (1 VU, 30s) | Да |
+| `load` | Стандартная нагрузка (10 VU, 5m) | Да |
+| `stress` | Ступенчатый рост до предела (до 100 VU) | Нет |
+| `spike` | Резкий всплеск нагрузки | Нет |
+| `soak` | Длительный тест на стабильность (10 VU, 30m) | Да |
+| `constantRate` | Фиксированная частота запросов (10 rps) | Нет |
+
+```bash
+# Smoke-тест (по умолчанию)
+k6 run --env ENV=dev tests/my-test.js
+
+# Load-тест с кастомными параметрами
+k6 run --env ENV=test --env PROFILE=load --env VUS=50 --env DURATION=10m tests/my-test.js
+
+# Stress-тест (stages фиксированы)
+k6 run --env ENV=test --env PROFILE=stress tests/my-test.js
+```
+
+## Конфигурация окружений
+
+Файл `config/environments.js` содержит настройки для `dev` и `test`. Добавляй свои окружения по аналогии.
+
+CLI-перезапись отдельных полей:
+```bash
+k6 run --env ENV=test --env BASE_URL=https://custom.api.com tests/my-test.js
+```
+
+## Thresholds
+
+Пороговые значения **зависят от проекта** — заполняй из ТЗ. Примеры в `options`:
+
+```js
+export const options = Object.assign(getK6OptionsWithEnv(), {
+  thresholds: {
+    http_req_duration: ['p(95)<500'],    // 95% запросов быстрее 500ms
+    http_req_failed: ['rate<0.01'],       // Менее 1% ошибок
+    checks: ['rate>0.99'],                // Более 99% проверок пройдено
+  },
+});
+```
+
+Документация k6: https://grafana.com/docs/k6/latest/using-k6/thresholds/
+
+## Авторизация (auth-store)
+
+Опциональный модуль. Подключай только если проект требует авторизации.
+
+### Как использовать
+
+1. Реализуй функцию `authorize(username, password, env)` — специфичную логику входа в твой сервис
+2. Вызови `preAuthenticateUsers()` в `setup()` — преавторизация всех пользователей
+3. В VU-коде используй `getValidSession()` — автоматически проверяет TTL и рефрешит
+4. При 401/403 используй `handleAuthError()` — автоматический refresh
+
+```js
+import { preAuthenticateUsers, getValidSession } from '../utils/auth-store.js';
+
+export function setup() {
+  return { sessions: preAuthenticateUsers(env, users, authorize) };
+}
+
+export default function (data) {
+  const session = getValidSession(user.username, data.sessions, env, authorize, user.password);
+  const headers = getBaseHeaders(session.token);
+  // ... запросы с headers
+}
+```
+
+Настраиваемые константы в `auth-store.js`:
+- `SESSION_LIFETIME_MINUTES = 10` — время жизни сессии
+- `SESSION_REFRESH_THRESHOLD_MINUTES = 6` — порог обновления
+
+Полный пример: `tests/example-auth.test.js`
+
+## ТестОпс интеграция (Allure)
+
+Фреймворк автоматически генерирует Allure-результаты в `allure-results/` при каждом прогоне.
+
+### Что генерируется
+
+- `*-result.json` — тест-кейс на каждый сценарий (с метриками avg, p90, p95)
+- `*-container.json` — container с HTML-отчётом как setup-фикстура
+- `*-attachment.html` — HTML-отчёт k6 (прикреплён к каждому тест-кейсу)
+
+### Имена тест-кейсов
+
+Формат: `METHOD /endpoint — Описание`
+
+Пример: `GET /station_data — Получение данных станции`
+
+Настраивается в `handleSummary()` через массив `scenarios`.
+
+### Загрузка результатов
+
+**Локально (IDE плагин):**
+Установи плагин Allure для IDE → открой папку `allure-results/`.
+
+**CI (Jenkins):**
+```bash
+# Добавь в Jenkinsfile после запуска k6:
+allurectl upload --project-id $ALLURE_PROJECT_ID allure-results/
+```
+
+Документация ТестОпс: https://docs.qatools.ru/
+
+## Think time
+
+Think time имитирует паузу пользователя между действиями.
+
+| Профиль | Think time |
+|---------|-----------|
+| `load`, `soak` | Рекомендуется (реалистичная нагрузка) |
+| `stress`, `spike` | НЕ использовать (нужна максимальная нагрузка) |
+| `smoke` | Не критично |
+| `constantRate` | Не применимо (частота задаётся executor) |
+
+```js
+import { randomIntBetween } from 'https://jslib.k6.io/k6-utils/1.2.0/index.js';
+sleep(randomIntBetween(1, 3));
+```
+
+## Параллельные сценарии
+
+Каждый тест-файл автономен и запускается отдельно. Для параллельного запуска — используй `options.scenarios`:
+
+```js
+export const options = {
+  scenarios: {
+    get_data: {
+      executor: 'constant-vus',
+      exec: 'getData',
+      vus: 5,
+      duration: '5m',
+    },
+    post_records: {
+      executor: 'constant-vus',
+      exec: 'postRecords',
+      vus: 3,
+      duration: '5m',
+    },
+  },
+};
+
+export function getData() { /* ... */ }
+export function postRecords() { /* ... */ }
+```
+
+## Версионирование
+
+Фреймворк — шаблонный репозиторий: **fork once, own forever**.
+
+1. Клонируй/форкни фреймворк как стартовую точку
+2. Далее проект живёт самостоятельно
+3. Обновления — осознанные cherry-pick из тегированных релизов
+
+Версии фиксируются через git tags (`v1.0`, `v1.1`).
