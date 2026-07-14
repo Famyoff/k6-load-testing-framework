@@ -1,14 +1,6 @@
-# k6 HTML Reporter
+# Минимальный локальный k6 HTML Reporter
 
-В эту папку нужно разместить файл `k6-reporter.bundle.js` — предсобранный бандл HTML-репортера.
-
-## Как получить
-
-1. Скачать из репозитория: https://github.com/benc-uk/k6-reporter
-2. Собрать (или использовать готовый из releases)
-3. Поместить файл `k6-reporter.bundle.js` в эту директорию
-
-Пока настоящий бандл не размещён, работает stub-репортер (минимальный HTML), лежащий в этой папке.
+`k6-reporter.bundle.js` — legacy filename текущей минимальной локальной реализации. Она строит простой HTML из aggregate-метрик k6 и входит в mandatory offline flow. Файл не является full third-party reporter.
 
 ## Использование
 
@@ -16,9 +8,8 @@
 import { htmlReport } from '../reporter/k6-reporter.bundle.js';
 ```
 
-Файл импортируется как ES-модуль в k6 runtime. Размер ~36 КБ.
+Файл импортируется как ES-модуль в k6 runtime без npm, build step и сетевых зависимостей.
 
-## Почему локальный файл, а не remote URL
+## Optional full reporter
 
-В корпоративной среде Газпрома сети изолированы — внешние URL ненадёжны.
-Предсобранный файл коммитится в репозиторий и работает без внешних зависимостей.
+Full reporter остаётся отдельным upgrade. При его внедрении рядом с кодом обязательно фиксируются exact upstream release URL, version, SHA-256 и license notice; checksum проверяется до commit. Текущий mandatory flow не требует этого upgrade.

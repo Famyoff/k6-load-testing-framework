@@ -1,11 +1,6 @@
 /**
- * k6 HTML Reporter — stub/placeholder.
- *
- * ЗАМЕНИ ЭТОТ ФАЙЛ настоящим бандлом k6-reporter:
- * https://github.com/benc-uk/k6-reporter
- *
- * Этот stub генерирует минимальный HTML-отчёт, чтобы фреймворк
- * работал из коробки без внешних зависимостей.
+ * Минимальный локальный k6 HTML reporter.
+ * Legacy filename сохранён для совместимости импортов.
  */
 
 export function htmlReport(data, opts) {
@@ -29,7 +24,7 @@ export function htmlReport(data, opts) {
     'td,th{border:1px solid #ddd;padding:8px;text-align:left}th{background:#f4f4f4}' +
     'h1{color:#333}.note{color:#999;font-style:italic}</style></head>' +
     '<body><h1>k6 Load Test Report</h1>' +
-    '<p class="note">Это stub-репортер. Замени reporter/k6-reporter.bundle.js настоящим бандлом для полного отчёта.</p>' +
+    '<p class="note">Минимальный локальный отчёт по aggregate-метрикам k6.</p>' +
     '<table><tr><th>Metric</th><th>Value</th></tr>' + rows + '</table>' +
     '</body></html>';
 }

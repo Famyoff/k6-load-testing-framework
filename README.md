@@ -6,19 +6,67 @@
 
 ## Quick Start
 
-Первый тест за 5 минут:
+Команды выполняются из корня repository на macOS. Перед стартом установи точно k6 v0.57.0 из [pinned official release](https://github.com/grafana/k6/releases/tag/v0.57.0) или корпоративного mirror, а также Python >=3.9. Для v1.0.0-rc2 matrix acceptance нужен Docker Desktop.
 
 ```bash
-# 1. Клонируй репозиторий
-git clone <repo-url> && cd k6-framework
+set -e
+test -z "${PYTHONOPTIMIZE:-}"
+python3 -c 'import sys; assert sys.version_info >= (3, 9)'
+test "$(k6 version | awk '{print $2}')" = "v0.57.0"
+find reports allure-results -maxdepth 1 -type f ! -name .gitkeep -delete
+k6 run --env SELFCHECK_CASE=pass tests/framework-selfcheck.test.js
+test -s "$(find reports -maxdepth 1 -type f -name '*.html' -print -quit)"
+python3 - <<'PY'
+import json
+from pathlib import Path
 
-# 2. Размести k6-reporter bundle (см. reporter/README.md)
-
-# 3. Запусти smoke-тест
-k6 run --env ENV=dev tests/example-simple.test.js
-
-# 4. Посмотри HTML-отчёт в reports/
+root = Path('allure-results')
+results = {p.stem.removesuffix('-result'): p for p in root.glob('*-result.json')}
+containers = list(root.glob('*-container.json'))
+attachments = {p.name for p in root.glob('*-attachment.html')}
+assert results and containers and attachments
+for path in [*results.values(), *containers]:
+    json.loads(path.read_text())
+for path in containers:
+    data = json.loads(path.read_text())
+    assert all(child in results for child in data.get('children', []))
+    for fixture in data.get('befores', []):
+        for attachment in fixture.get('attachments', []):
+            assert attachment['source'] in attachments
+PY
 ```
+
+Это offline self-check: он не делает project HTTP requests. Success — все команды дали exit code `0`, k6 показал threshold `PASS`, а integrity gate подтвердил связанные HTML, result, container и attachment. Любая ошибка останавливает flow; одного exit code k6 недостаточно.
+
+До smoke замени endpoint paths в копии example-теста, подготовь реальные `BASE_URL`, `AUTH_URL` и users. `data/users.json` — только placeholder, его credentials не используются в реальном прогоне. Передай secrets через ignored/mounted `data/users.json` или environment-specific корпоративный secret mechanism, затем:
+
+```bash
+set -e
+test -n "${BASE_URL:-}"
+test -n "${AUTH_URL:-}"
+python3 - <<'PY'
+import json
+
+with open('data/users.json') as source:
+    users = json.load(source)
+invalid = any(
+    not user.get('username') or not user.get('password') or user['password'] == 'changeme'
+    for user in users
+)
+if not users or invalid:
+    raise SystemExit('replace placeholder users before smoke')
+PY
+k6 run --env ENV=dev --env PROFILE=smoke --env BASE_URL="$BASE_URL" --env AUTH_URL="$AUTH_URL" tests/example-auth.test.js
+```
+
+Недоступный endpoint, failed threshold/check или неполные artifacts — это failed smoke, а не допустимый success.
+
+## Поддерживаемые runtime
+
+- k6 v0.57.0 — обязательный локальный runtime.
+- k6 v1.0.0-rc2 — поддерживаемый RC server runtime; для matrix acceptance нужен Docker Desktop.
+
+Другие версии unsupported до отдельного matrix-run. k6 v2 меняет default summary schema; текущий legacy parser считается несовместимым до отдельной upgrade-spec и regression matrix.
 
 ## Структура проекта
 
@@ -43,7 +91,7 @@ k6-framework/
 ├── data/
 │   └── users.json           — тестовые данные (SharedArray)
 ├── reporter/
-│   └── k6-reporter.bundle.js   — HTML-репортер (предсобранный)
+│   └── k6-reporter.bundle.js   — минимальный локальный HTML-репортер
 ├── reports/                 — сгенерированные HTML-отчёты
 ├── allure-results/          — результаты для ТестОпс (генерируются автоматически)
 └── README.md
@@ -84,7 +132,7 @@ k6 run --env ENV=test --env BASE_URL=https://custom.api.com tests/my-test.js
 
 ## Thresholds
 
-Пороговые значения **зависят от проекта** — заполняй из ТЗ. Примеры в `options`:
+Пороговые значения **зависят от проекта** — заполняй из ТЗ. k6 checks сами по себе не меняют exit code; поэтому examples содержат обязательный gate `checks: ['rate==1']`. Performance thresholds задаёт проект. Примеры в `options`:
 
 ```js
 export const options = Object.assign(getK6OptionsWithEnv(), {
@@ -143,7 +191,7 @@ Tracked `data/users.json` содержит только placeholder credentials.
 
 ## ТестОпс интеграция (Allure)
 
-Фреймворк автоматически генерирует Allure-результаты в `allure-results/` при каждом прогоне.
+Фреймворк генерирует HTML минимальным локальным reporter и Allure-результаты только для runs с валидным `generateSummary()` config: `reportName`, `env` и непустой `scenarios`. Гарантия действует только после прохождения post-run artifact integrity gate из Quick Start. Output-каталоги tracked через `.gitkeep`.
 
 ### Что генерируется
 
@@ -197,9 +245,14 @@ Think time имитирует паузу пользователя между д�
 | `constantRate` | Не применимо (частота задаётся executor) |
 
 ```js
-import { randomIntBetween } from 'https://jslib.k6.io/k6-utils/1.2.0/index.js';
+function randomIntBetween(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
 sleep(randomIntBetween(1, 3));
 ```
+
+Runtime remote imports запрещены: offline flow использует локальный helper или vendored code.
 
 ## Параллельные сценарии
 
