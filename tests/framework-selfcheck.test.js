@@ -168,10 +168,93 @@ function validateArtifacts(files) {
   assert(attachmentRefs > 0, 'missing attachment reference');
 }
 
+function validConfig(overrides) {
+  return Object.assign({ reportName: 'SelfCheck', env: 'local', scenarios }, overrides || {});
+}
+
+function assertInvalidSummary(data, config, path) {
+  let error;
+  try {
+    generateSummary(data, config);
+  } catch (caught) {
+    error = caught;
+  }
+  assert(error, `${path} accepted`);
+  assert(error.message === `generateSummary: invalid ${path}`, `${path} error does not name the field`);
+}
+
+function validateInvalidSummaries() {
+  const cases = [
+    [null, validConfig(), 'data'],
+    [{ root_group: fakeData.root_group }, validConfig(), 'data.metrics'],
+    [{ metrics: fakeData.metrics }, validConfig(), 'data.root_group'],
+    [fakeData, null, 'config'],
+    [fakeData, validConfig({ reportName: ' ' }), 'config.reportName'],
+    [fakeData, validConfig({ env: 1 }), 'config.env'],
+    [fakeData, validConfig({ scenarios: [] }), 'config.scenarios'],
+    [fakeData, validConfig({ scenarios: [null] }), 'config.scenarios[0]'],
+    [fakeData, validConfig({ scenarios: [{ name: 'invalid', suite: 'Self-check' }] }), 'config.scenarios[0].name'],
+    [fakeData, validConfig({ scenarios: [{ name: scenarios[0].name, suite: ' ' }] }), 'config.scenarios[0].suite'],
+    [fakeData, validConfig({ scenarios: [{ name: scenarios[0].name, suite: 'Self-check', subSuite: '' }] }), 'config.scenarios[0].subSuite'],
+    [fakeData, validConfig({ scenarios: [scenarios[0], scenarios[0]] }), 'config.scenarios[1].name'],
+  ];
+
+  for (const testCase of cases) assertInvalidSummary(testCase[0], testCase[1], testCase[2]);
+}
+
+function htmlKey(files) {
+  return Object.keys(files).find((key) => key.indexOf('reports/') === 0 && key.endsWith('.html'));
+}
+
+function container(files) {
+  const key = Object.keys(files).find((name) => name.endsWith('-container.json'));
+  return JSON.parse(files[key]);
+}
+
+function validateSummaryArtifacts() {
+  const unsafeConfig = validConfig({
+    reportName: '../<Report>' + 'x'.repeat(300),
+    env: '..\\prod/dev',
+  });
+  const first = generateSummary(fakeData, unsafeConfig);
+  const second = generateSummary(fakeData, unsafeConfig);
+  const firstHtmlKey = htmlKey(first);
+  const basename = firstHtmlKey.slice('reports/'.length);
+  assert(/^[A-Za-z0-9_-]+\.html$/.test(basename), `unsafe HTML basename: ${basename}`);
+  assert(basename.length <= 255, `HTML basename is too long: ${basename.length}`);
+  assert(firstHtmlKey !== htmlKey(second), 'HTML paths collided');
+  assert(container(first).befores[0].status === 'passed', 'successful HTML fixture is not passed');
+
+  let reads = 0;
+  const metrics = Object.assign({}, fakeData.metrics);
+  Object.defineProperty(metrics, 'http_req_duration', {
+    enumerable: true,
+    get() {
+      reads++;
+      if (reads === 2) throw new Error(`<script>alert("x")</script> & 'boom'`);
+      return fakeData.metrics.http_req_duration;
+    },
+  });
+  const failed = generateSummary(Object.assign({}, fakeData, { metrics }), validConfig());
+  const html = failed[htmlKey(failed)];
+  assert(html.indexOf('<script>') === -1, 'reporter markup was not escaped');
+  assert(html.indexOf('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;boom&#39;') !== -1, 'escaped reporter message is missing');
+  assert(container(failed).befores[0].status === 'broken', 'failed HTML fixture is not broken');
+  validateArtifacts(failed);
+}
+
 export default function () {}
 
 export function handleSummary() {
   validateProfiles();
+
+  if (__ENV.SELFCHECK_CASE === 'invalid-config') {
+    validateInvalidSummaries();
+    console.log('SELFCHECK PASSED');
+    return {};
+  }
+
+  validateSummaryArtifacts();
 
   const files = generateSummary(fakeData, {
     reportName: 'SelfCheck',

@@ -20,6 +20,59 @@
 
 import { htmlReport } from '../reporter/k6-reporter.bundle.js';
 
+let summarySequence = 0;
+
+function invalid(path) {
+  throw new Error(`generateSummary: invalid ${path}`);
+}
+
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function validateSummaryInput(data, config) {
+  if (!isObject(data)) invalid('data');
+  if (!isObject(data.metrics)) invalid('data.metrics');
+  if (!isObject(data.root_group)) invalid('data.root_group');
+  if (!isObject(config)) invalid('config');
+  if (!isNonEmptyString(config.reportName)) invalid('config.reportName');
+  if (!isNonEmptyString(config.env)) invalid('config.env');
+  if (!Array.isArray(config.scenarios) || config.scenarios.length === 0) invalid('config.scenarios');
+
+  const names = {};
+  for (let i = 0; i < config.scenarios.length; i++) {
+    const scenario = config.scenarios[i];
+    const path = `config.scenarios[${i}]`;
+    if (!isObject(scenario)) invalid(path);
+    if (!isNonEmptyString(scenario.name) || !/^[A-Z]+ \/\S+ \u2014 \S.*$/.test(scenario.name)) {
+      invalid(`${path}.name`);
+    }
+    if (names[scenario.name]) invalid(`${path}.name`);
+    names[scenario.name] = true;
+    if (!isNonEmptyString(scenario.suite)) invalid(`${path}.suite`);
+    if (scenario.subSuite !== undefined && !isNonEmptyString(scenario.subSuite)) {
+      invalid(`${path}.subSuite`);
+    }
+  }
+}
+
+function safeFilenamePart(value) {
+  return value.replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+function escapeHtml(value) {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 /**
  * Генерирует UUID v4 (упрощённая реализация для k6 runtime).
  */
@@ -58,9 +111,11 @@ function simpleHash(str) {
  * @returns {object} Объект для k6 handleSummary
  */
 export function generateSummary(data, config) {
-  const reportName = config.reportName || 'k6 Load Test';
-  const env = config.env || 'unknown';
-  const scenarios = config.scenarios || [];
+  validateSummaryInput(data, config);
+
+  const reportName = config.reportName;
+  const env = config.env;
+  const scenarios = config.scenarios;
   const now = Date.now();
   const testDurationMs = Math.round((data.state && data.state.testRunDurationMs) || 0);
   const testStart = now - testDurationMs;
@@ -72,21 +127,22 @@ export function generateSummary(data, config) {
   result['stdout'] = textSummary(data);
 
   // 2. HTML-отчёт
-  const htmlFileName = `${reportName.replace(/[^a-zA-Z0-9_\-]/g, '_')}-${env}-${dateStr}.html`;
+  const htmlFilePrefix = `${safeFilenamePart(reportName)}-${safeFilenamePart(env)}`.slice(0, 160);
+  const htmlFileName = `${htmlFilePrefix}-${dateStr}-${++summarySequence}-${uuid()}.html`;
   let htmlContent;
+  let htmlStatus = 'passed';
   try {
     htmlContent = htmlReport(data);
     result[`reports/${htmlFileName}`] = htmlContent;
   } catch (e) {
-    console.warn(`HTML report generation failed: ${e.message}`);
-    htmlContent = `<html><body><h1>Report generation failed</h1><p>${e.message}</p></body></html>`;
+    const message = e && e.message !== undefined ? String(e.message) : String(e);
+    console.warn(`HTML report generation failed: ${message}`);
+    htmlContent = `<html><body><h1>Report generation failed</h1><p>${escapeHtml(message)}</p></body></html>`;
+    htmlStatus = 'broken';
     result[`reports/${htmlFileName}`] = htmlContent;
   }
 
   // 3. Allure results
-  if (scenarios.length === 0) {
-    console.warn('generateSummary: config.scenarios is empty — Allure results will not be generated. Add scenarios to enable Allure/ТестОпс integration.');
-  }
   if (scenarios.length > 0) {
     const containerUuid = uuid();
     const htmlAttachmentUuid = uuid();
@@ -151,7 +207,7 @@ export function generateSummary(data, config) {
       befores: [
         {
           name: 'Grafana k6 HTML-\u043E\u0442\u0447\u0451\u0442',
-          status: 'passed',
+          status: htmlStatus,
           start: testStart,
           stop: now,
           attachments: [
