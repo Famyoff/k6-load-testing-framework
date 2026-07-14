@@ -35,8 +35,10 @@ export function healthcheck(url, opts) {
         console.log(`Healthcheck passed: ${url} (attempt ${attempt})`);
         return;
       }
+      // status 0 = запрос не дошёл до сервера, k6 кладёт причину в res.error
+      const detail = res.status === 0 ? `error: ${res.error}` : `status ${res.status}`;
       console.warn(
-        `Healthcheck attempt ${attempt}/${retries}: ${url} returned status ${res.status}`
+        `Healthcheck attempt ${attempt}/${retries}: ${url} — ${detail}`
       );
     } catch (e) {
       console.warn(

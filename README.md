@@ -30,6 +30,7 @@ k6-framework/
 ├── tests/
 │   ├── example-simple.test.js   — минимальный пример (без авторизации)
 │   ├── example-auth.test.js     — полный пример (с авторизацией)
+│   ├── framework-selfcheck.test.js — самопроверка фреймворка (без HTTP)
 │   └── domain/                  — вложенность по доменам (при необходимости)
 │       └── endpoint.test.js
 ├── utils/
@@ -145,6 +146,19 @@ export default function (data) {
 Пример: `GET /station_data — Получение данных станции`
 
 Настраивается в `handleSummary()` через массив `scenarios`.
+
+**Статус тест-кейса** определяется по checks самого сценария: часть имени до « — »
+(`GET /station_data`) сопоставляется с именами checks (`GET /station_data: status 200`).
+Поэтому имя сценария и `name` в `checkResponse()` должны начинаться одинаково.
+Если подходящих checks нет — берётся общий статус прогона.
+
+### Самопроверка фреймворка
+
+После изменений в `utils/` прогони самопроверку (без HTTP-запросов):
+
+```bash
+k6 run tests/framework-selfcheck.test.js
+```
 
 ### Загрузка результатов
 

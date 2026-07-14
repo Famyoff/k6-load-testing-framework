@@ -44,9 +44,11 @@ export function checkResponse(res, expectedStatus, name) {
     } catch (e) {
       bodyPreview = '[binary or unreadable body]';
     }
+    // status 0 = запрос не дошёл до сервера (DNS, connection refused, timeout) — детали в res.error
     debugLog(`${name} FAILED: expected ${expectedStatus}, got ${res.status}`, {
       url: res.url,
       status: res.status,
+      error: res.error || undefined,
       body: bodyPreview,
     });
   }

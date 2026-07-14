@@ -5,7 +5,7 @@
  * 1. setup() → VU через иммутабельные данные: preAuthenticateUsers()
  * 2. Per-VU кэш с TTL: getValidSession(), handleAuthError()
  *
- * Проект реализует только функцию authorize(username, env) со специфичной логикой входа.
+ * Проект реализует только функцию authorize(username, password, env) со специфичной логикой входа.
  * Фреймворк предоставляет всё остальное.
  *
  * Использование:
@@ -13,13 +13,11 @@
  *   import { preAuthenticateUsers, getValidSession, handleAuthError } from '../utils/auth-store.js';
  *
  *   // Реализуй свою функцию авторизации:
- *   function authorize(username, env) {
- *     const res = http.post(`${env.authUrl}/login`, JSON.stringify({ username, password: '...' }));
+ *   function authorize(username, password, env) {
+ *     const res = http.post(`${env.authUrl}/login`, JSON.stringify({ username, password }));
  *     return { token: res.json('access_token'), cookies: res.cookies };
  *   }
  */
-
-import { sleep } from 'k6';
 
 // Настраиваемые константы
 const SESSION_LIFETIME_MINUTES = 10;
@@ -81,6 +79,8 @@ export function preAuthenticateUsers(env, users, authorizeFn) {
  * @returns {object} Валидная сессия { token, cookies }
  */
 export function getValidSession(username, setupSessions, env, authorizeFn, password) {
+  setupSessions = setupSessions || {};
+
   // Проверяем per-VU кэш (пропускаем пустые fallback-сессии)
   const cached = vuSessionCache.get(username);
   if (cached && cached.token && !isSessionExpiring(cached.createdAt)) {

@@ -62,6 +62,8 @@ export function generateSummary(data, config) {
   const env = config.env || 'unknown';
   const scenarios = config.scenarios || [];
   const now = Date.now();
+  const testDurationMs = Math.round((data.state && data.state.testRunDurationMs) || 0);
+  const testStart = now - testDurationMs;
   const dateStr = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
 
   const result = {};
@@ -90,6 +92,9 @@ export function generateSummary(data, config) {
     const htmlAttachmentUuid = uuid();
     const childUuids = [];
 
+    const overallStatus = getOverallStatus(data);
+    const allChecks = collectChecks(data.root_group, []);
+
     // Allure result для каждого сценария
     for (var i = 0; i < scenarios.length; i++) {
       var scenario = scenarios[i];
@@ -97,6 +102,7 @@ export function generateSummary(data, config) {
       childUuids.push(resultUuid);
 
       var hashId = simpleHash(reportName + '.' + scenario.name);
+      var scenarioStatus = getScenarioStatus(allChecks, scenario.name, overallStatus);
 
       var allureResult = {
         uuid: resultUuid,
@@ -106,8 +112,8 @@ export function generateSummary(data, config) {
           scenario.name.split(' ')[0].toLowerCase() + '_' +
           (scenario.subSuite || scenario.suite).toLowerCase().replace(/\s+/g, '_'),
         name: scenario.name,
-        status: getOverallStatus(data),
-        start: now,
+        status: scenarioStatus,
+        start: testStart,
         stop: now,
         labels: [
           { name: 'parentSuite', value: reportName },
@@ -119,8 +125,8 @@ export function generateSummary(data, config) {
         steps: [
           {
             name: scenario.name.split(' \u2014 ').pop() + ': completed',
-            status: getOverallStatus(data),
-            start: now,
+            status: scenarioStatus,
+            start: testStart,
             stop: now,
           },
         ],
@@ -139,14 +145,14 @@ export function generateSummary(data, config) {
     // Allure container с befores фикстурой
     var container = {
       uuid: containerUuid,
-      start: now,
+      start: testStart,
       stop: now,
       children: childUuids,
       befores: [
         {
           name: 'Grafana k6 HTML-\u043E\u0442\u0447\u0451\u0442',
           status: 'passed',
-          start: now,
+          start: testStart,
           stop: now,
           attachments: [
             {
@@ -166,19 +172,59 @@ export function generateSummary(data, config) {
 }
 
 /**
- * Определяет общий статус теста на основе thresholds.
+ * Определяет общий статус теста: провален любой check или пересечён любой threshold.
  */
 function getOverallStatus(data) {
   if (!data || !data.metrics) return 'broken';
 
   for (var key in data.metrics) {
-    if (key.indexOf('checks') === 0 && data.metrics[key].values) {
-      var rate = data.metrics[key].values.rate;
+    var metric = data.metrics[key];
+    if (key.indexOf('checks') === 0 && metric.values) {
+      var rate = metric.values.rate;
       if (typeof rate === 'number' && rate < 1) return 'failed';
+    }
+    if (metric.thresholds) {
+      for (var t in metric.thresholds) {
+        if (metric.thresholds[t] && metric.thresholds[t].ok === false) return 'failed';
+      }
     }
   }
 
   return 'passed';
+}
+
+/**
+ * Рекурсивно собирает все checks из дерева групп k6 (data.root_group).
+ */
+function collectChecks(groupNode, acc) {
+  if (!groupNode) return acc;
+  var checks = groupNode.checks || [];
+  for (var i = 0; i < checks.length; i++) acc.push(checks[i]);
+  var groups = groupNode.groups || [];
+  for (var j = 0; j < groups.length; j++) collectChecks(groups[j], acc);
+  return acc;
+}
+
+/**
+ * Статус конкретного сценария по его checks.
+ *
+ * Сопоставление по соглашению: имя check начинается с части имени сценария
+ * до " — " (т.е. 'METHOD /endpoint'). Пример: сценарий 'GET /api/v1/data — Получение данных'
+ * матчится с check 'GET /api/v1/data: status 200'.
+ * Если подходящих checks нет — используется общий статус теста (fallbackStatus).
+ */
+function getScenarioStatus(allChecks, scenarioName, fallbackStatus) {
+  var prefix = scenarioName.split(' \u2014 ')[0].trim();
+  var matched = false;
+
+  for (var i = 0; i < allChecks.length; i++) {
+    if (allChecks[i].name.indexOf(prefix) === 0) {
+      matched = true;
+      if (allChecks[i].fails > 0) return 'failed';
+    }
+  }
+
+  return matched ? 'passed' : fallbackStatus;
 }
 
 /**
@@ -219,6 +265,16 @@ function textSummary(data) {
     var httpReqs = data.metrics['http_reqs'];
     if (httpReqs && httpReqs.values) {
       lines.push('http_reqs: ' + (httpReqs.values.count || 0));
+    }
+
+    var httpFailed = data.metrics['http_req_failed'];
+    if (httpFailed && httpFailed.values && typeof httpFailed.values.rate === 'number') {
+      lines.push('http_req_failed: ' + (httpFailed.values.rate * 100).toFixed(2) + '%');
+    }
+
+    var checks = data.metrics['checks'];
+    if (checks && checks.values) {
+      lines.push('checks: ' + (checks.values.passes || 0) + ' passed, ' + (checks.values.fails || 0) + ' failed');
     }
   }
 
