@@ -1,4 +1,5 @@
 import { generateSummary } from '../utils/handle-summary.js';
+import { getK6OptionsWithEnv } from '../config/profiles.js';
 
 export const options = { vus: 1, iterations: 1 };
 
@@ -21,6 +22,89 @@ const fakeData = {
 
 function assert(condition, message) {
   if (!condition) throw new Error(`SELFCHECK FAILED: ${message}`);
+}
+
+function withProfileEnv(values, callback) {
+  const names = ['VUS', 'ITERATIONS', 'DURATION'];
+  const previous = {};
+
+  for (const name of names) {
+    previous[name] = {
+      exists: Object.prototype.hasOwnProperty.call(__ENV, name),
+      value: __ENV[name],
+    };
+    if (Object.prototype.hasOwnProperty.call(values, name)) __ENV[name] = values[name];
+    else delete __ENV[name];
+  }
+
+  try {
+    return callback();
+  } finally {
+    for (const name of names) {
+      if (previous[name].exists) __ENV[name] = previous[name].value;
+      else delete __ENV[name];
+    }
+  }
+}
+
+function assertInvalidProfile(name, value) {
+  withProfileEnv({ [name]: value }, () => {
+    let error;
+    try {
+      getK6OptionsWithEnv('smoke');
+    } catch (caught) {
+      error = caught;
+    }
+    assert(error, `${name}=${value} accepted`);
+    assert(error.message.indexOf(name) !== -1, `${name} error does not name the field`);
+  });
+}
+
+function validateProfiles() {
+  withProfileEnv({ VUS: '1', ITERATIONS: '1' }, () => {
+    const profile = getK6OptionsWithEnv('smoke');
+    assert(profile.vus === 1 && profile.iterations === 1, 'minimum integer boundary was rejected');
+  });
+  withProfileEnv({ VUS: '12' }, () => {
+    assert(getK6OptionsWithEnv('smoke').vus === 12, 'VUS was not parsed exactly');
+  });
+  withProfileEnv({ VUS: '9007199254740991' }, () => {
+    assert(
+      getK6OptionsWithEnv('smoke').vus === Number.MAX_SAFE_INTEGER,
+      'MAX_SAFE_INTEGER VUS was rejected'
+    );
+  });
+  withProfileEnv({ ITERATIONS: '7', DURATION: '1m30s' }, () => {
+    const profile = getK6OptionsWithEnv('smoke');
+    assert(profile.iterations === 7, 'ITERATIONS was not parsed exactly');
+    assert(profile.duration === undefined, 'ITERATIONS did not remove duration');
+  });
+
+  for (const name of ['VUS', 'ITERATIONS']) {
+    for (const value of ['12abc', '1.5', '1e2', '0', '-1', '9007199254740992', '']) {
+      assertInvalidProfile(name, value);
+    }
+  }
+
+  for (const value of ['1m30s', '500ms', '1.5m']) {
+    withProfileEnv({ DURATION: value }, () => {
+      assert(getK6OptionsWithEnv('smoke').duration === value, `DURATION=${value} was normalized`);
+    });
+  }
+  for (const value of ['0s', '0m0s', '00.00s', '', '30sec']) {
+    assertInvalidProfile('DURATION', value);
+  }
+
+  withProfileEnv({ VUS: '99', ITERATIONS: '77', DURATION: '9m' }, () => {
+    const stages = getK6OptionsWithEnv('stress');
+    const scenariosProfile = getK6OptionsWithEnv('constantRate');
+    assert(stages.stages.length === 5 && stages.vus === undefined, 'stages profile was overridden');
+    assert(
+      scenariosProfile.scenarios.constant_request_rate.rate === 10 &&
+        scenariosProfile.vus === undefined,
+      'scenarios profile was overridden'
+    );
+  });
 }
 
 function validateAttachmentSources(value, files) {
@@ -87,6 +171,8 @@ function validateArtifacts(files) {
 export default function () {}
 
 export function handleSummary() {
+  validateProfiles();
+
   const files = generateSummary(fakeData, {
     reportName: 'SelfCheck',
     env: 'local',

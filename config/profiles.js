@@ -59,6 +59,17 @@ const profiles = {
   },
 };
 
+function parsePositiveInteger(name) {
+  const value = __ENV[name];
+  const parsed = Number(value);
+
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(`Invalid ${name} value: "${value}". Must be a positive safe integer.`);
+  }
+
+  return parsed;
+}
+
 /**
  * Возвращает k6 options для указанного профиля.
  *
@@ -82,27 +93,23 @@ export function getK6OptionsWithEnv(profileName) {
 
   // CLI-перезапись только для простых профилей (vus + duration)
   if (opts.vus !== undefined && !opts.stages && !opts.scenarios) {
-    if (__ENV.VUS) {
-      var parsedVUs = parseInt(__ENV.VUS, 10);
-      if (isNaN(parsedVUs) || parsedVUs <= 0) {
-        throw new Error(`Invalid VUS value: "${__ENV.VUS}". Must be a positive integer.`);
-      }
-      opts.vus = parsedVUs;
+    if (__ENV.VUS !== undefined) {
+      opts.vus = parsePositiveInteger('VUS');
     }
-    if (__ENV.DURATION) {
-      if (!/^\d+(\.\d+)?(ms|s|m|h|d)(\d+(\.\d+)?(ms|s|m|h|d))*$/.test(__ENV.DURATION)) {
+    if (__ENV.DURATION !== undefined) {
+      const duration = __ENV.DURATION;
+      if (
+        !/^\d+(\.\d+)?(ms|s|m|h|d)(\d+(\.\d+)?(ms|s|m|h|d))*$/.test(duration) ||
+        !/[1-9]/.test(duration)
+      ) {
         throw new Error(
-          `Invalid DURATION value: "${__ENV.DURATION}". Expected k6 duration format: 30s, 5m, 1h30m, 500ms, etc.`
+          `Invalid DURATION value: "${duration}". Expected a positive k6 duration: 30s, 5m, 1h30m, 500ms, etc.`
         );
       }
-      opts.duration = __ENV.DURATION;
+      opts.duration = duration;
     }
-    if (__ENV.ITERATIONS) {
-      var parsedIter = parseInt(__ENV.ITERATIONS, 10);
-      if (isNaN(parsedIter) || parsedIter <= 0) {
-        throw new Error(`Invalid ITERATIONS value: "${__ENV.ITERATIONS}". Must be a positive integer.`);
-      }
-      opts.iterations = parsedIter;
+    if (__ENV.ITERATIONS !== undefined) {
+      opts.iterations = parsePositiveInteger('ITERATIONS');
       delete opts.duration;
     }
   }
