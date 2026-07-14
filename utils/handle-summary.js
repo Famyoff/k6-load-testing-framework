@@ -150,6 +150,7 @@ export function generateSummary(data, config) {
 
     const overallStatus = getOverallStatus(data);
     const allChecks = collectChecks(data.root_group, []);
+    const runWideFailure = hasFailedNonCheckThreshold(data) || hasUnmatchedFailedCheck(allChecks, scenarios);
 
     // Allure result для каждого сценария
     for (var i = 0; i < scenarios.length; i++) {
@@ -158,7 +159,7 @@ export function generateSummary(data, config) {
       childUuids.push(resultUuid);
 
       var hashId = simpleHash(reportName + '.' + scenario.name);
-      var scenarioStatus = getScenarioStatus(allChecks, scenario.name, overallStatus);
+      var scenarioStatus = getScenarioStatus(allChecks, scenario.name, overallStatus, runWideFailure);
 
       var allureResult = {
         uuid: resultUuid,
@@ -233,9 +234,12 @@ export function generateSummary(data, config) {
 function getOverallStatus(data) {
   if (!data || !data.metrics) return 'broken';
 
+  var iterations = data.metrics['iterations'];
+  if (!iterations || !iterations.values || !(iterations.values.count > 0)) return 'broken';
+
   for (var key in data.metrics) {
     var metric = data.metrics[key];
-    if (key.indexOf('checks') === 0 && metric.values) {
+    if (isChecksMetric(key) && metric.values) {
       var rate = metric.values.rate;
       if (typeof rate === 'number' && rate < 1) return 'failed';
     }
@@ -247,6 +251,34 @@ function getOverallStatus(data) {
   }
 
   return 'passed';
+}
+
+function isChecksMetric(name) {
+  return name === 'checks' || (name.indexOf('checks{') === 0 && name.endsWith('}'));
+}
+
+function hasFailedNonCheckThreshold(data) {
+  for (var key in data.metrics) {
+    if (isChecksMetric(key)) continue;
+    var thresholds = data.metrics[key].thresholds || {};
+    for (var expression in thresholds) {
+      if (thresholds[expression] && thresholds[expression].ok === false) return true;
+    }
+  }
+  return false;
+}
+
+function hasUnmatchedFailedCheck(allChecks, scenarios) {
+  for (var i = 0; i < allChecks.length; i++) {
+    if (!(allChecks[i].fails > 0)) continue;
+    var matched = false;
+    for (var j = 0; j < scenarios.length; j++) {
+      var prefix = scenarios[j].name.split(' \u2014 ')[0].trim() + ': ';
+      if (allChecks[i].name.indexOf(prefix) === 0) matched = true;
+    }
+    if (!matched) return true;
+  }
+  return false;
 }
 
 /**
@@ -269,8 +301,11 @@ function collectChecks(groupNode, acc) {
  * матчится с check 'GET /api/v1/data: status 200'.
  * Если подходящих checks нет — используется общий статус теста (fallbackStatus).
  */
-function getScenarioStatus(allChecks, scenarioName, fallbackStatus) {
-  var prefix = scenarioName.split(' \u2014 ')[0].trim();
+function getScenarioStatus(allChecks, scenarioName, fallbackStatus, runWideFailure) {
+  if (fallbackStatus === 'broken') return 'broken';
+  if (runWideFailure) return 'failed';
+
+  var prefix = scenarioName.split(' \u2014 ')[0].trim() + ': ';
   var matched = false;
 
   for (var i = 0; i < allChecks.length; i++) {
@@ -292,9 +327,9 @@ function extractMetricParameters(data) {
 
   if (httpDuration && httpDuration.values) {
     var v = httpDuration.values;
-    if (typeof v.avg === 'number') params.push({ name: 'avg', value: v.avg.toFixed(2) + 'ms' });
-    if (typeof v['p(90)'] === 'number') params.push({ name: 'p(90)', value: v['p(90)'].toFixed(2) + 'ms' });
-    if (typeof v['p(95)'] === 'number') params.push({ name: 'p(95)', value: v['p(95)'].toFixed(2) + 'ms' });
+    if (typeof v.avg === 'number') params.push({ name: 'global.http_req_duration.avg', value: v.avg.toFixed(2) + 'ms' });
+    if (typeof v['p(90)'] === 'number') params.push({ name: 'global.http_req_duration.p90', value: v['p(90)'].toFixed(2) + 'ms' });
+    if (typeof v['p(95)'] === 'number') params.push({ name: 'global.http_req_duration.p95', value: v['p(95)'].toFixed(2) + 'ms' });
   }
 
   return params;
@@ -331,6 +366,21 @@ function textSummary(data) {
     var checks = data.metrics['checks'];
     if (checks && checks.values) {
       lines.push('checks: ' + (checks.values.passes || 0) + ' passed, ' + (checks.values.fails || 0) + ' failed');
+    }
+
+    for (var gateName of ['iterations', 'dropped_iterations']) {
+      var gate = data.metrics[gateName];
+      if (gate && gate.values) lines.push(gateName + ': ' + (gate.values.count || 0));
+    }
+
+    for (var metricName in data.metrics) {
+      var thresholds = data.metrics[metricName].thresholds || {};
+      for (var expression in thresholds) {
+        lines.push(
+          metricName + ' threshold "' + expression + '": ' +
+          (thresholds[expression] && thresholds[expression].ok === true ? 'PASS' : 'FAIL')
+        );
+      }
     }
   }
 

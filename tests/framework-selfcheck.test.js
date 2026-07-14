@@ -1,14 +1,44 @@
+import { check } from 'k6';
+import { Rate, Trend } from 'k6/metrics';
 import { generateSummary } from '../utils/handle-summary.js';
 import { getK6OptionsWithEnv } from '../config/profiles.js';
 
-export const options = { vus: 1, iterations: 1 };
+const selfcheckCase = __ENV.SELFCHECK_CASE || 'pass';
+const selfcheckCases = ['pass', 'failed-check', 'failed-threshold', 'prefix-isolation', 'invalid-config'];
+if (selfcheckCases.indexOf(selfcheckCase) === -1) {
+  throw new Error(`Unknown SELFCHECK_CASE: ${selfcheckCase}`);
+}
+
+export const options = {
+  vus: 1,
+  iterations: 1,
+  thresholds:
+    selfcheckCase === 'pass' || selfcheckCase === 'failed-check'
+      ? { checks: ['rate==1'] }
+      : selfcheckCase === 'failed-threshold'
+        ? { selfcheck_threshold: ['avg<1'] }
+        : {},
+};
 
 const scenarios = [{ name: 'GET /api/ok — self-check', suite: 'Self-check' }];
+const prefixScenarios = [
+  { name: 'GET /api/data — exact prefix', suite: 'Self-check' },
+  { name: 'GET /api/data/extra — longer prefix', suite: 'Self-check' },
+  { name: 'GET /api/data:archive — colon boundary', suite: 'Self-check' },
+];
+const runtimeScenarios =
+  selfcheckCase === 'prefix-isolation' || selfcheckCase === 'failed-threshold'
+    ? prefixScenarios
+    : scenarios;
+const ignoredChecksMetric = new Rate('checks_custom');
+const thresholdMetric = new Trend('selfcheck_threshold');
 
-const fakeData = {
+// Synthetic only for unreachable validation/no-op branches; runtime evidence uses handleSummary(data).
+const syntheticData = {
   state: { testRunDurationMs: 5000 },
   metrics: {
     checks: { type: 'rate', values: { rate: 1, passes: 1, fails: 0 } },
+    iterations: { type: 'counter', values: { count: 1, rate: 1 } },
     http_req_duration: {
       type: 'trend',
       values: { avg: 10, 'p(90)': 20, 'p(95)': 30 },
@@ -123,7 +153,7 @@ function validateAttachmentSources(value, files) {
   return count;
 }
 
-function validateArtifacts(files) {
+function validateArtifacts(files, expectedScenarios) {
   const htmlKeys = [];
   const attachmentKeys = [];
   const containerKeys = [];
@@ -141,14 +171,24 @@ function validateArtifacts(files) {
   assert(htmlKeys.length > 0, 'missing HTML report');
   assert(attachmentKeys.length > 0, 'missing Allure attachment');
   assert(containerKeys.length > 0, 'missing Allure container');
-  assert(resultKeys.length === scenarios.length, `expected ${scenarios.length} result, got ${resultKeys.length}`);
+  assert(
+    resultKeys.length === expectedScenarios.length,
+    `expected ${expectedScenarios.length} result, got ${resultKeys.length}`
+  );
 
   const resultUuids = {};
+  const resultNames = {};
   for (const key of resultKeys) {
-    const uuid = json[key].uuid;
+    const result = json[key];
+    const uuid = result.uuid;
     assert(typeof uuid === 'string' && uuid.length > 0, `missing result UUID: ${key}`);
     assert(!resultUuids[uuid], `duplicate result UUID: ${uuid}`);
+    assert(!resultNames[result.name], `duplicate result name: ${result.name}`);
     resultUuids[uuid] = true;
+    resultNames[result.name] = true;
+  }
+  for (const scenario of expectedScenarios) {
+    assert(resultNames[scenario.name], `missing result: ${scenario.name}`);
   }
 
   let attachmentRefs = 0;
@@ -186,17 +226,17 @@ function assertInvalidSummary(data, config, path) {
 function validateInvalidSummaries() {
   const cases = [
     [null, validConfig(), 'data'],
-    [{ root_group: fakeData.root_group }, validConfig(), 'data.metrics'],
-    [{ metrics: fakeData.metrics }, validConfig(), 'data.root_group'],
-    [fakeData, null, 'config'],
-    [fakeData, validConfig({ reportName: ' ' }), 'config.reportName'],
-    [fakeData, validConfig({ env: 1 }), 'config.env'],
-    [fakeData, validConfig({ scenarios: [] }), 'config.scenarios'],
-    [fakeData, validConfig({ scenarios: [null] }), 'config.scenarios[0]'],
-    [fakeData, validConfig({ scenarios: [{ name: 'invalid', suite: 'Self-check' }] }), 'config.scenarios[0].name'],
-    [fakeData, validConfig({ scenarios: [{ name: scenarios[0].name, suite: ' ' }] }), 'config.scenarios[0].suite'],
-    [fakeData, validConfig({ scenarios: [{ name: scenarios[0].name, suite: 'Self-check', subSuite: '' }] }), 'config.scenarios[0].subSuite'],
-    [fakeData, validConfig({ scenarios: [scenarios[0], scenarios[0]] }), 'config.scenarios[1].name'],
+    [{ root_group: syntheticData.root_group }, validConfig(), 'data.metrics'],
+    [{ metrics: syntheticData.metrics }, validConfig(), 'data.root_group'],
+    [syntheticData, null, 'config'],
+    [syntheticData, validConfig({ reportName: ' ' }), 'config.reportName'],
+    [syntheticData, validConfig({ env: 1 }), 'config.env'],
+    [syntheticData, validConfig({ scenarios: [] }), 'config.scenarios'],
+    [syntheticData, validConfig({ scenarios: [null] }), 'config.scenarios[0]'],
+    [syntheticData, validConfig({ scenarios: [{ name: 'invalid', suite: 'Self-check' }] }), 'config.scenarios[0].name'],
+    [syntheticData, validConfig({ scenarios: [{ name: scenarios[0].name, suite: ' ' }] }), 'config.scenarios[0].suite'],
+    [syntheticData, validConfig({ scenarios: [{ name: scenarios[0].name, suite: 'Self-check', subSuite: '' }] }), 'config.scenarios[0].subSuite'],
+    [syntheticData, validConfig({ scenarios: [scenarios[0], scenarios[0]] }), 'config.scenarios[1].name'],
   ];
 
   for (const testCase of cases) assertInvalidSummary(testCase[0], testCase[1], testCase[2]);
@@ -211,58 +251,161 @@ function container(files) {
   return JSON.parse(files[key]);
 }
 
+function results(files) {
+  const byName = {};
+  for (const key in files) {
+    if (key.endsWith('-result.json')) {
+      const result = JSON.parse(files[key]);
+      byName[result.name] = result;
+    }
+  }
+  return byName;
+}
+
+function assertAllResultsStatus(files, status) {
+  const byName = results(files);
+  assert(Object.keys(byName).length > 0, 'missing Allure results');
+  for (const name in byName) assert(byName[name].status === status, `${name} is not ${status}`);
+}
+
 function validateSummaryArtifacts() {
   const unsafeConfig = validConfig({
     reportName: '../<Report>' + 'x'.repeat(300),
     env: '..\\prod/dev',
   });
-  const first = generateSummary(fakeData, unsafeConfig);
-  const second = generateSummary(fakeData, unsafeConfig);
+  const first = generateSummary(syntheticData, unsafeConfig);
+  const second = generateSummary(syntheticData, unsafeConfig);
   const firstHtmlKey = htmlKey(first);
   const basename = firstHtmlKey.slice('reports/'.length);
   assert(/^[A-Za-z0-9_-]+\.html$/.test(basename), `unsafe HTML basename: ${basename}`);
   assert(basename.length <= 255, `HTML basename is too long: ${basename.length}`);
   assert(firstHtmlKey !== htmlKey(second), 'HTML paths collided');
   assert(container(first).befores[0].status === 'passed', 'successful HTML fixture is not passed');
+  const parameterNames = results(first)[scenarios[0].name].parameters.map((item) => item.name);
+  for (const name of [
+    'global.http_req_duration.avg',
+    'global.http_req_duration.p90',
+    'global.http_req_duration.p95',
+  ]) {
+    assert(parameterNames.indexOf(name) !== -1, `missing Allure parameter: ${name}`);
+  }
+  assert(parameterNames.indexOf('avg') === -1, 'aggregate latency is labeled as scenario latency');
 
   let reads = 0;
-  const metrics = Object.assign({}, fakeData.metrics);
+  const metrics = Object.assign({}, syntheticData.metrics);
   Object.defineProperty(metrics, 'http_req_duration', {
     enumerable: true,
     get() {
       reads++;
-      if (reads === 2) throw new Error(`<script>alert("x")</script> & 'boom'`);
-      return fakeData.metrics.http_req_duration;
+      if (reads === 3) throw new Error(`<script>alert("x")</script> & 'boom'`);
+      return syntheticData.metrics.http_req_duration;
     },
   });
-  const failed = generateSummary(Object.assign({}, fakeData, { metrics }), validConfig());
+  const failed = generateSummary(Object.assign({}, syntheticData, { metrics }), validConfig());
   const html = failed[htmlKey(failed)];
   assert(html.indexOf('<script>') === -1, 'reporter markup was not escaped');
   assert(html.indexOf('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;boom&#39;') !== -1, 'escaped reporter message is missing');
   assert(container(failed).befores[0].status === 'broken', 'failed HTML fixture is not broken');
-  validateArtifacts(failed);
+  validateArtifacts(failed, scenarios);
 }
 
-export default function () {}
+function validateStatusBoundaries() {
+  const missingIterations = Object.assign({}, syntheticData.metrics);
+  delete missingIterations.iterations;
+  const missing = generateSummary(
+    Object.assign({}, syntheticData, { metrics: missingIterations }),
+    validConfig()
+  );
+  assertAllResultsStatus(missing, 'broken');
 
-export function handleSummary() {
+  const zeroIterations = Object.assign({}, syntheticData.metrics, {
+    iterations: { type: 'counter', values: { count: 0, rate: 0 } },
+    selfcheck_threshold: {
+      type: 'trend',
+      values: { avg: 2 },
+      thresholds: { 'avg<1': { ok: false } },
+    },
+  });
+  const zero = generateSummary(
+    Object.assign({}, syntheticData, { metrics: zeroIterations }),
+    validConfig({ scenarios: prefixScenarios })
+  );
+  assertAllResultsStatus(zero, 'broken');
+}
+
+function validateGateSummary(data, files) {
+  for (const name of ['checks', 'iterations', 'dropped_iterations']) {
+    if (data.metrics[name]) assert(files.stdout.indexOf(`${name}:`) !== -1, `${name} is missing from stdout`);
+  }
+
+  for (const metricName in data.metrics) {
+    const thresholds = data.metrics[metricName].thresholds || {};
+    for (const expression in thresholds) {
+      const status = thresholds[expression] && thresholds[expression].ok === true ? 'PASS' : 'FAIL';
+      assert(
+        files.stdout.indexOf(`${metricName} threshold "${expression}": ${status}`) !== -1,
+        `${metricName} ${expression} is missing from stdout`
+      );
+    }
+  }
+}
+
+function validateRuntimeSummary(data, files) {
+  assert(data.metrics.iterations.values.count > 0, 'runtime lifecycle has no iterations');
+  validateArtifacts(files, runtimeScenarios);
+  validateGateSummary(data, files);
+
+  const byName = results(files);
+  if (selfcheckCase === 'prefix-isolation') {
+    assert(byName[prefixScenarios[0].name].status === 'passed', 'exact prefix scenario did not pass');
+    assert(byName[prefixScenarios[1].name].status === 'failed', 'longer prefix scenario did not fail');
+    assert(byName[prefixScenarios[2].name].status === 'failed', 'colon prefix scenario did not fail');
+  } else if (selfcheckCase === 'failed-check' || selfcheckCase === 'failed-threshold') {
+    assertAllResultsStatus(files, 'failed');
+  } else {
+    assertAllResultsStatus(files, 'passed');
+  }
+}
+
+export default function () {
+  ignoredChecksMetric.add(false);
+  thresholdMetric.add(selfcheckCase === 'failed-threshold' ? 2 : 0);
+
+  if (selfcheckCase === 'prefix-isolation') {
+    check(true, { 'GET /api/data: status 200': (value) => value });
+    check(false, { 'GET /api/data/extra: deliberate failure': (value) => value });
+    check(false, { 'GET /api/data:archive: deliberate failure': (value) => value });
+  } else if (selfcheckCase === 'failed-threshold') {
+    check(true, { 'GET /api/data: status 200': (value) => value });
+    check(true, { 'GET /api/data/extra: status 200': (value) => value });
+    check(true, { 'GET /api/data:archive: status 200': (value) => value });
+  } else if (selfcheckCase === 'failed-check') {
+    check(false, { 'GET /api/unmatched: deliberate failure': (value) => value });
+  } else {
+    check(true, { 'GET /api/ok: status 200': (value) => value });
+  }
+}
+
+export function handleSummary(data) {
   validateProfiles();
 
-  if (__ENV.SELFCHECK_CASE === 'invalid-config') {
+  if (selfcheckCase === 'invalid-config') {
     validateInvalidSummaries();
+    assertInvalidSummary(data, validConfig({ reportName: ' ' }), 'config.reportName');
     console.log('SELFCHECK PASSED');
     return {};
   }
 
   validateSummaryArtifacts();
+  validateStatusBoundaries();
 
-  const files = generateSummary(fakeData, {
+  const files = generateSummary(data, {
     reportName: 'SelfCheck',
     env: 'local',
-    scenarios,
+    scenarios: runtimeScenarios,
   });
 
-  validateArtifacts(files);
+  validateRuntimeSummary(data, files);
   console.log('SELFCHECK PASSED');
   return files;
 }

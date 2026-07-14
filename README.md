@@ -135,7 +135,7 @@ export default function (data) {
 
 ### Что генерируется
 
-- `*-result.json` — тест-кейс на каждый сценарий (с метриками avg, p90, p95)
+- `*-result.json` — тест-кейс на каждый сценарий; при наличии `http_req_duration` его параметры называются `global.http_req_duration.*`. Это aggregate latency всего run, а не endpoint/test case; endpoint-level latency без tagged submetrics не публикуется.
 - `*-container.json` — container с HTML-отчётом как setup-фикстура
 - `*-attachment.html` — HTML-отчёт k6 (прикреплён к каждому тест-кейсу)
 
@@ -147,7 +147,7 @@ export default function (data) {
 
 Настраивается в `handleSummary()` через массив `scenarios`.
 
-**Статус тест-кейса** определяется по checks самого сценария: часть имени до « — »
+**Статус тест-кейса** определяется по checks самого сценария, если run-wide status не `broken`, non-check threshold не провален и нет unmatched failed check: часть имени до « — »
 (`GET /station_data`) сопоставляется с именами checks (`GET /station_data: status 200`).
 Поэтому имя сценария и `name` в `checkResponse()` должны начинаться одинаково.
 Если подходящих checks нет — берётся общий статус прогона.

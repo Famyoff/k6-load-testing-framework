@@ -24,13 +24,13 @@ import { generateSummary } from '../utils/handle-summary.js';
 const env = getEnvironment();
 
 export const options = Object.assign(getK6OptionsWithEnv(), {
-  // Thresholds: заполни из ТЗ проекта.
-  // Примеры:
-  // thresholds: {
-  //   http_req_duration: ['p(95)<500'],    // 95% запросов быстрее 500ms
-  //   http_req_failed: ['rate<0.01'],       // Менее 1% ошибок
-  //   checks: ['rate>0.99'],                // Более 99% проверок пройдено
-  // },
+  // Проектные thresholds добавь из ТЗ; checks остаётся обязательным gate.
+  thresholds: {
+    checks: ['rate==1'],
+    // Примеры:
+    // http_req_duration: ['p(95)<500'],    // 95% запросов быстрее 500ms
+    // http_req_failed: ['rate<0.01'],       // Менее 1% ошибок
+  },
 });
 
 // --- Сценарий ---

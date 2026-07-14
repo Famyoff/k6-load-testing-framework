@@ -31,12 +31,12 @@ import { generateSummary } from '../utils/handle-summary.js';
 const env = getEnvironment();
 
 export const options = Object.assign(getK6OptionsWithEnv(), {
-  // Thresholds: заполни из ТЗ проекта.
-  // thresholds: {
-  //   http_req_duration: ['p(95)<500'],
-  //   http_req_failed: ['rate<0.01'],
-  //   checks: ['rate>0.99'],
-  // },
+  // Проектные thresholds добавь из ТЗ; checks остаётся обязательным gate.
+  thresholds: {
+    checks: ['rate==1'],
+    // http_req_duration: ['p(95)<500'],
+    // http_req_failed: ['rate<0.01'],
+  },
 });
 
 // Тестовые данные через SharedArray (загружается один раз, шарится между VU)
