@@ -2,6 +2,8 @@ import { check } from 'k6';
 import { Rate, Trend } from 'k6/metrics';
 import { generateSummary } from '../utils/handle-summary.js';
 import { getK6OptionsWithEnv } from '../config/profiles.js';
+import { getBaseHeaders } from '../utils/base-headers.js';
+import { preAuthenticateUsers, getValidSession, handleAuthError } from '../utils/auth-store.js';
 
 const selfcheckCase = __ENV.SELFCHECK_CASE || 'pass';
 const selfcheckCases = ['pass', 'failed-check', 'failed-threshold', 'prefix-isolation', 'invalid-config'];
@@ -52,6 +54,166 @@ const syntheticData = {
 
 function assert(condition, message) {
   if (!condition) throw new Error(`SELFCHECK FAILED: ${message}`);
+}
+
+function assertError(callback, path) {
+  let error;
+  try {
+    callback();
+  } catch (caught) {
+    error = caught;
+  }
+  assert(error, `${path} accepted`);
+  assert(error.message.indexOf(path) !== -1, `${path} error does not name the field`);
+  return error;
+}
+
+function validateAuthState() {
+  const validUser = { username: 'valid', password: 'secret' };
+  for (const [users, authorizeFn, path] of [
+    [null, undefined, 'users'],
+    [[], undefined, 'users'],
+    [[null], undefined, 'users[0]'],
+    [[{ username: ' ', password: 'secret' }], undefined, 'users[0].username'],
+    [[{ username: 'valid', password: '' }], undefined, 'users[0].password'],
+    [[validUser, validUser], undefined, 'users[1].username'],
+    [[validUser], null, 'authorizeFn'],
+  ]) {
+    let calls = 0;
+    const authorize = authorizeFn === null ? null : () => calls++;
+    assertError(() => preAuthenticateUsers({}, users, authorize), path);
+    assert(calls === 0, `${path} was checked after authorization`);
+  }
+
+  const partial = preAuthenticateUsers(
+    {},
+    [validUser, { username: 'invalid', password: 'secret' }],
+    (username) => (username === 'valid' ? { token: 'setup-token' } : null)
+  );
+  assert(
+    Object.keys(partial).length === 1 &&
+      partial.valid.token === 'setup-token' &&
+      Number.isFinite(partial.valid.createdAt),
+    'partial pre-auth kept an invalid session'
+  );
+  const throwValue = (value) => () => {
+    throw value;
+  };
+  for (const token of [' ', 'token value']) {
+    assertError(
+      () => preAuthenticateUsers({}, [validUser], () => ({ token })),
+      'all 1 authentication attempts failed'
+    );
+  }
+  assertError(
+    () => preAuthenticateUsers({}, [validUser], throwValue(null)),
+    'all 1 authentication attempts failed'
+  );
+  assertError(
+    () => preAuthenticateUsers({}, [validUser], throwValue(undefined)),
+    'all 1 authentication attempts failed'
+  );
+  const preserved = assertError(
+    () => preAuthenticateUsers({}, [validUser], throwValue('auth detail')),
+    'all 1 authentication attempts failed'
+  );
+  assert(preserved.message.indexOf('auth detail') !== -1, 'pre-auth error detail was lost');
+
+  const now = Date.now();
+  const resolve = (username, setup, authorize) =>
+    getValidSession(username, setup, {}, authorize, 'secret');
+  let refreshCalls = 0;
+  const poisonedCached = resolve('invalid-cached-valid-setup', {}, () => ({ token: 'cached' }));
+  poisonedCached.createdAt = NaN;
+  const fromSetup = resolve(
+    'invalid-cached-valid-setup',
+    { 'invalid-cached-valid-setup': { token: 'setup-fresh', createdAt: now } },
+    () => {
+      refreshCalls++;
+      return { token: 'unused' };
+    }
+  );
+  assert(fromSetup.token === 'setup-fresh' && refreshCalls === 0, 'valid setup session was not selected');
+
+  const validCached = resolve('valid-cached-invalid-setup', {}, () => ({ token: 'cached-fresh' }));
+  const fromCached = resolve(
+    'valid-cached-invalid-setup',
+    { 'valid-cached-invalid-setup': { token: '', createdAt: now } },
+    () => {
+      refreshCalls++;
+      return { token: 'unused' };
+    }
+  );
+  assert(fromCached === validCached && refreshCalls === 0, 'valid cached session was not selected');
+
+  for (const createdAt of [NaN, Infinity, -1, now + 60000]) {
+    const username = `invalid-created-at-${String(createdAt)}`;
+    const refreshed = resolve(
+      username,
+      { [username]: { token: 'invalid-created-at', createdAt } },
+      () => ({ token: 'refreshed' })
+    );
+    assert(refreshed.token === 'refreshed', `invalid createdAt was accepted: ${createdAt}`);
+  }
+
+  const poisonedSetupCached = resolve('setup-fallback', {}, () => ({ token: 'poisoned-cached' }));
+  poisonedSetupCached.token = '';
+  const setupFallback = { token: 'setup-fallback', createdAt: now - 7 * 60 * 1000 };
+  const fallback = resolve(
+    'setup-fallback',
+    { 'setup-fallback': setupFallback },
+    throwValue(null)
+  );
+  assert(fallback === setupFallback, 'valid expiring setup fallback was rejected');
+
+  const cachedFallback = resolve('cached-fallback', {}, () => ({ token: 'cached-fallback' }));
+  cachedFallback.createdAt = now - 7 * 60 * 1000;
+  const fromCachedFallback = resolve(
+    'cached-fallback',
+    { 'cached-fallback': { token: 'expired-setup', createdAt: now - 11 * 60 * 1000 } },
+    throwValue(undefined)
+  );
+  assert(fromCachedFallback === cachedFallback, 'valid cached fallback was rejected');
+
+  const invalidFallback = resolve(
+    'invalid-fallback',
+    { 'invalid-fallback': { token: 'token', createdAt: NaN } },
+    () => null
+  );
+  assert(invalidFallback.token === '' && invalidFallback.createdAt === 0, 'invalid fallback was selected');
+
+  assertError(() => resolve('invalid-authorize', {}, null), 'authorizeFn');
+  assertError(() => handleAuthError({ status: 401 }, 'user', 'secret', {}, null), 'authorizeFn');
+
+  const refreshed = handleAuthError(
+    { status: 401 },
+    'handled-success',
+    'secret',
+    {},
+    () => ({ token: 'handled-token' })
+  );
+  assert(refreshed && refreshed.token === 'handled-token', 'valid auth refresh was rejected');
+  assert(
+    resolve('handled-success', {}, () => ({ token: 'unused' })) === refreshed,
+    'auth refresh was not cached'
+  );
+
+  for (const [res, authorize, message] of [
+    [null, () => ({ token: 'unused' }), 'null response was not ignored'],
+    [{ status: 401 }, () => null, 'null refresh result was accepted'],
+    [{ status: 403 }, () => ({ token: ' ' }), 'blank refresh token was accepted'],
+    [{ status: 401 }, throwValue(undefined), 'undefined refresh error escaped'],
+    [{ status: 500 }, () => ({ token: 'unused' }), 'non-auth response triggered refresh'],
+  ]) {
+    assert(handleAuthError(res, 'user', 'secret', {}, authorize) === null, message);
+  }
+
+  const publicHeaders = getBaseHeaders();
+  assert(publicHeaders.Authorization === undefined, 'missing token emitted Authorization');
+  assert(getBaseHeaders('token').Authorization === 'Bearer token', 'valid token changed');
+  for (const token of ['', ' ', 'token value', null, 1]) {
+    assertError(() => getBaseHeaders(token), 'token');
+  }
 }
 
 function withProfileEnv(values, callback) {
@@ -388,6 +550,7 @@ export default function () {
 
 export function handleSummary(data) {
   validateProfiles();
+  validateAuthState();
 
   if (selfcheckCase === 'invalid-config') {
     validateInvalidSummaries();

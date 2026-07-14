@@ -11,6 +11,10 @@
  * @returns {object} Заголовки для передачи в k6 http.get/post params
  */
 export function getBaseHeaders(token, opts) {
+  if (token !== undefined && (typeof token !== 'string' || token === '' || /\s/.test(token))) {
+    throw new Error('getBaseHeaders: invalid token');
+  }
+
   const withContentType = !(opts && opts.withContentType === false);
   const headers = {
     Accept: 'application/json',
@@ -20,7 +24,7 @@ export function getBaseHeaders(token, opts) {
     headers['Content-Type'] = 'application/json';
   }
 
-  if (token) {
+  if (token !== undefined) {
     headers['Authorization'] = `Bearer ${token}`;
   }
 

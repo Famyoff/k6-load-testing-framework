@@ -37,28 +37,28 @@ const vuSessionCache = new Map();
  * @returns {object} Объект сессий по username
  */
 export function preAuthenticateUsers(env, users, authorizeFn) {
+  validatePreAuthInput(users, authorizeFn);
+
   const sessions = {};
   let failCount = 0;
+  let lastError = '';
 
   for (let i = 0; i < users.length; i++) {
     const user = users[i];
     try {
       const result = authorizeFn(user.username, user.password, env);
-      sessions[user.username] = {
-        token: result.token,
-        cookies: result.cookies || null,
-        createdAt: Date.now(),
-      };
+      sessions[user.username] = createSession(result);
       console.log(`Pre-authenticated: ${user.username}`);
     } catch (e) {
       failCount++;
-      console.error(`Failed to pre-authenticate ${user.username}: ${e.message}`);
+      lastError = errorMessage(e);
+      console.error(`Failed to pre-authenticate ${user.username}: ${lastError}`);
     }
   }
 
   if (failCount > 0) {
     if (failCount === users.length) {
-      console.error(`WARNING: All ${failCount} pre-authentication attempts failed. VUs will attempt individual auth.`);
+      throw new Error(`preAuthenticateUsers: all ${failCount} authentication attempts failed: ${lastError}`);
     } else {
       console.warn(`WARNING: ${failCount}/${users.length} pre-authentication attempts failed. Affected VUs will attempt individual auth.`);
     }
@@ -79,17 +79,18 @@ export function preAuthenticateUsers(env, users, authorizeFn) {
  * @returns {object} Валидная сессия { token, cookies }
  */
 export function getValidSession(username, setupSessions, env, authorizeFn, password) {
+  validateAuthorizeFn(authorizeFn);
   setupSessions = setupSessions || {};
 
   // Проверяем per-VU кэш (пропускаем пустые fallback-сессии)
   const cached = vuSessionCache.get(username);
-  if (cached && cached.token && !isSessionExpiring(cached.createdAt)) {
+  if (isValidSession(cached) && !isSessionExpiring(cached.createdAt)) {
     return cached;
   }
 
   // Проверяем сессию из setup() (пропускаем жёстко истёкшие)
   const setupSession = setupSessions[username];
-  if (setupSession && !isSessionExpiring(setupSession.createdAt)) {
+  if (isValidSession(setupSession) && !isSessionExpiring(setupSession.createdAt)) {
     vuSessionCache.set(username, setupSession);
     return setupSession;
   }
@@ -97,18 +98,16 @@ export function getValidSession(username, setupSessions, env, authorizeFn, passw
   // Refresh
   try {
     const result = authorizeFn(username, password, env);
-    const newSession = {
-      token: result.token,
-      cookies: result.cookies || null,
-      createdAt: Date.now(),
-    };
+    const newSession = createSession(result);
     vuSessionCache.set(username, newSession);
     return newSession;
   } catch (e) {
-    console.error(`Session refresh failed for ${username}: ${e.message}`);
-    // Возвращаем устаревшую сессию, если есть и не истекла полностью
-    var fallback = cached || setupSession;
-    if (fallback && !isSessionExpired(fallback.createdAt)) return fallback;
+    console.error(`Session refresh failed for ${username}: ${errorMessage(e)}`);
+    if (isValidSession(cached) && !isSessionExpired(cached.createdAt)) return cached;
+    if (isValidSession(setupSession) && !isSessionExpired(setupSession.createdAt)) {
+      vuSessionCache.set(username, setupSession);
+      return setupSession;
+    }
     // Пустой fallback — не кэшируем, чтобы retry происходил на каждой итерации
     console.warn(`No valid session for ${username} — using empty fallback. Requests will likely fail.`);
     return { token: '', cookies: null, createdAt: 0 };
@@ -127,22 +126,82 @@ export function getValidSession(username, setupSessions, env, authorizeFn, passw
  * @returns {object|null} Новая сессия или null при неудаче
  */
 export function handleAuthError(res, username, password, env, authorizeFn) {
-  if (res.status !== 401 && res.status !== 403) {
+  validateAuthorizeFn(authorizeFn);
+  if (!res || (res.status !== 401 && res.status !== 403)) {
     return null;
   }
 
   try {
     const result = authorizeFn(username, password, env);
-    const newSession = {
-      token: result.token,
-      cookies: result.cookies || null,
-      createdAt: Date.now(),
-    };
+    const newSession = createSession(result);
     vuSessionCache.set(username, newSession);
     return newSession;
   } catch (e) {
-    console.error(`Auth refresh failed for ${username}: ${e.message}`);
+    console.error(`Auth refresh failed for ${username}: ${errorMessage(e)}`);
     return null;
+  }
+}
+
+function validatePreAuthInput(users, authorizeFn) {
+  if (!Array.isArray(users) || users.length === 0) {
+    throw new Error('preAuthenticateUsers: invalid users');
+  }
+  validateAuthorizeFn(authorizeFn);
+
+  const usernames = [];
+  for (let i = 0; i < users.length; i++) {
+    const user = users[i];
+    if (!user || typeof user !== 'object') {
+      throw new Error(`preAuthenticateUsers: invalid users[${i}]`);
+    }
+    for (const field of ['username', 'password']) {
+      if (typeof user[field] !== 'string' || user[field].trim() === '') {
+        throw new Error(`preAuthenticateUsers: invalid users[${i}].${field}`);
+      }
+    }
+    if (usernames.indexOf(user.username) !== -1) {
+      throw new Error(`preAuthenticateUsers: duplicate users[${i}].username`);
+    }
+    usernames.push(user.username);
+  }
+}
+
+function createSession(result) {
+  if (!result || !isValidToken(result.token)) {
+    throw new Error('authorizeFn: invalid result.token');
+  }
+  return {
+    token: result.token,
+    cookies: result.cookies || null,
+    createdAt: Date.now(),
+  };
+}
+
+function isValidSession(session) {
+  return !!(
+    session &&
+    isValidToken(session.token) &&
+    Number.isFinite(session.createdAt) &&
+    session.createdAt >= 0 &&
+    session.createdAt <= Date.now()
+  );
+}
+
+function validateAuthorizeFn(authorizeFn) {
+  if (typeof authorizeFn !== 'function') {
+    throw new Error('auth-store: invalid authorizeFn');
+  }
+}
+
+function isValidToken(token) {
+  return typeof token === 'string' && token !== '' && !/\s/.test(token);
+}
+
+function errorMessage(value) {
+  try {
+    return value && typeof value.message === 'string' ? value.message : String(value);
+  } catch (_) {
+    return 'unknown error';
   }
 }
 
