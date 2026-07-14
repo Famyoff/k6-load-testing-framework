@@ -28,10 +28,20 @@ export function healthcheck(url, opts) {
   const interval = (opts && opts.interval !== undefined) ? opts.interval : 5;
   const timeout = (opts && opts.timeout !== undefined) ? opts.timeout : 10;
 
+  if (!Number.isSafeInteger(retries) || retries < 1) {
+    throw new Error('healthcheck: invalid retries');
+  }
+  if (!Number.isFinite(interval) || interval < 0) {
+    throw new Error('healthcheck: invalid interval');
+  }
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    throw new Error('healthcheck: invalid timeout');
+  }
+
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       const res = http.get(url, { timeout: `${timeout}s` });
-      if (res.status >= 200 && res.status < 400) {
+      if (isHealthyStatus(res.status)) {
         console.log(`Healthcheck passed: ${url} (attempt ${attempt})`);
         return;
       }
@@ -54,4 +64,8 @@ export function healthcheck(url, opts) {
   throw new Error(
     `Service unavailable after ${retries} retries: ${url}`
   );
+}
+
+export function isHealthyStatus(status) {
+  return status >= 200 && status < 400;
 }

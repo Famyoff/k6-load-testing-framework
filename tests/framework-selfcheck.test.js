@@ -4,6 +4,8 @@ import { generateSummary } from '../utils/handle-summary.js';
 import { getK6OptionsWithEnv } from '../config/profiles.js';
 import { getBaseHeaders } from '../utils/base-headers.js';
 import { preAuthenticateUsers, getValidSession, handleAuthError } from '../utils/auth-store.js';
+import { debugLog } from '../utils/debug-log.js';
+import { healthcheck, isHealthyStatus } from '../utils/healthcheck.js';
 
 const selfcheckCase = __ENV.SELFCHECK_CASE || 'pass';
 const selfcheckCases = ['pass', 'failed-check', 'failed-threshold', 'prefix-isolation', 'invalid-config'];
@@ -66,6 +68,128 @@ function assertError(callback, path) {
   assert(error, `${path} accepted`);
   assert(error.message.indexOf(path) !== -1, `${path} error does not name the field`);
   return error;
+}
+
+function validateDebugAndHealthBoundaries() {
+  const previousDebug = __ENV.DEBUG;
+  let reads = 0;
+  const unreadable = {};
+  Object.defineProperty(unreadable, 'value', {
+    enumerable: true,
+    get() {
+      reads++;
+      throw new Error('getter must not run');
+    },
+  });
+
+  delete __ENV.DEBUG;
+  debugLog('disabled', unreadable);
+  assert(reads === 0, 'default DEBUG serialized payload');
+  __ENV.DEBUG = 'false';
+  debugLog('disabled', unreadable);
+  assert(reads === 0, 'DEBUG=false serialized payload');
+  if (previousDebug === undefined) delete __ENV.DEBUG;
+  else __ENV.DEBUG = previousDebug;
+
+  if (previousDebug === 'true') {
+    const cyclic = {
+      url: 'https://example.test/path?token=query-secret#fragment-secret',
+      Authorization: 'bearer-secret',
+      accessToken: 'token-secret',
+      clientSecret: 'client-secret',
+      'Set-Cookie': 'set-cookie-secret',
+      error: 'GET https://example.test/error?error-secret#fragment failed',
+      nested: {
+        password: 'password-secret',
+        cookieValue: 'cookie-secret',
+        body: 'response-body-secret',
+      },
+      bigint: BigInt(42),
+      unreadable,
+      large: 'x'.repeat(10000),
+    };
+    cyclic.self = cyclic;
+    cyclic.largeList = [];
+    for (let index = 0; index < 100; index++) cyclic.largeList.push('y'.repeat(100));
+
+    const output = debugLog('boundary', cyclic);
+
+    assert(output.length <= 4096, 'debug output is not bounded');
+    assert(output.indexOf('https://example.test/path') !== -1, 'sanitized URL is missing');
+    for (const value of [
+      'query-secret',
+      'fragment-secret',
+      'bearer-secret',
+      'token-secret',
+      'client-secret',
+      'set-cookie-secret',
+      'error-secret',
+      'password-secret',
+      'cookie-secret',
+      'response-body-secret',
+    ]) {
+      assert(output.indexOf(value) === -1, `debug output leaked ${value}`);
+    }
+    for (const marker of [
+      '[REDACTED]',
+      '[CIRCULAR]',
+      '[BigInt: 42]',
+      '[UNREADABLE]',
+      '[TRUNCATED]',
+    ]) {
+      assert(output.indexOf(marker) !== -1, `debug output is missing ${marker}`);
+    }
+
+    const rootUrl = debugLog(
+      'root-url',
+      'https://example.test/root?root-secret#fragment'
+    );
+    assert(rootUrl.indexOf('root-secret') === -1, 'root URL leaked query');
+
+    const sparse = [];
+    sparse[10000] = 'sparse-tail';
+    const sparseOutput = debugLog('sparse', sparse);
+    assert(sparseOutput.indexOf('sparse-tail') !== -1, 'sparse array was expanded');
+
+    const prototype = {};
+    for (let index = 0; index <= 100; index++) prototype[`inherited${index}`] = index;
+    const inherited = Object.create(prototype);
+    inherited.own = 'value';
+    assert(
+      debugLog('inherited', inherited).indexOf('[MAX_ITEMS]') !== -1,
+      'inherited properties bypassed traversal limit'
+    );
+  }
+
+  const messageOutput = debugLog(
+    `GET https://example.test/path?token=message-secret#fragment ${'x'.repeat(10000)}`
+  );
+  if (previousDebug === 'true') {
+    assert(messageOutput.length <= 4096, 'debug message is not bounded');
+    assert(messageOutput.indexOf('message-secret') === -1, 'debug message leaked URL query');
+  }
+
+  assert(isHealthyStatus(200), 'health status 200 was rejected');
+  assert(isHealthyStatus(399), 'health status 399 was rejected');
+  assert(!isHealthyStatus(199), 'health status 199 was accepted');
+  assert(!isHealthyStatus(400), 'health status 400 was accepted');
+
+  for (const [option, values] of [
+    ['retries', [0, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1, '1']],
+    ['interval', [-1, Infinity, NaN, '0']],
+    ['timeout', [0, -1, Infinity, NaN, '1']],
+  ]) {
+    for (const value of values) {
+      assertError(
+        () =>
+          healthcheck(
+            'not a valid URL',
+            Object.assign({}, { retries: 1, interval: 0, timeout: 1 }, { [option]: value })
+          ),
+        option
+      );
+    }
+  }
 }
 
 function validateAuthState() {
@@ -551,6 +675,7 @@ export default function () {
 export function handleSummary(data) {
   validateProfiles();
   validateAuthState();
+  validateDebugAndHealthBoundaries();
 
   if (selfcheckCase === 'invalid-config') {
     validateInvalidSummaries();

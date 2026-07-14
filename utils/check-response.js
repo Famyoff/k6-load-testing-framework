@@ -38,18 +38,17 @@ export function checkResponse(res, expectedStatus, name) {
   });
 
   if (!passed) {
-    var bodyPreview = '';
-    try {
-      bodyPreview = res.body ? String(res.body).substring(0, 200) : '';
-    } catch (e) {
-      bodyPreview = '[binary or unreadable body]';
-    }
     // status 0 = запрос не дошёл до сервера (DNS, connection refused, timeout) — детали в res.error
-    debugLog(`${name} FAILED: expected ${expectedStatus}, got ${res.status}`, {
-      url: res.url,
-      status: res.status,
-      error: res.error || undefined,
-      body: bodyPreview,
+    debugLog(`${name} FAILED: expected ${expectedStatus}`, {
+      get url() {
+        return res.url;
+      },
+      get status() {
+        return res.status;
+      },
+      get error() {
+        return res.error || undefined;
+      },
     });
   }
 
