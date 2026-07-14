@@ -108,8 +108,10 @@ export const options = Object.assign(getK6OptionsWithEnv(), {
 2. Вызови `preAuthenticateUsers()` в `setup()` — преавторизация всех пользователей
 3. В VU-коде используй `getValidSession()` — автоматически проверяет TTL и рефрешит
 4. При 401/403 используй `handleAuthError()` — автоматический refresh
+5. Перенеси cookies из setup/refresh-сессии в `http.cookieJar()` для `env.baseUrl` до защищённого запроса; для bearer-only сессии это no-op
 
 ```js
+import http from 'k6/http';
 import { preAuthenticateUsers, getValidSession } from '../utils/auth-store.js';
 
 export function setup() {
@@ -118,6 +120,10 @@ export function setup() {
 
 export default function (data) {
   const session = getValidSession(user.username, data.sessions, env, authorize, user.password);
+  Object.keys(session.cookies || {}).forEach(function (name) {
+    const cookie = session.cookies[name][0];
+    if (cookie) http.cookieJar().set(env.baseUrl, name, cookie.value);
+  });
   const headers = getBaseHeaders(session.token);
   // ... запросы с headers
 }
@@ -126,6 +132,12 @@ export default function (data) {
 Настраиваемые константы в `auth-store.js`:
 - `SESSION_LIFETIME_MINUTES = 10` — время жизни сессии
 - `SESSION_REFRESH_THRESHOLD_MINUTES = 6` — порог обновления
+
+`POST` и другие non-idempotent запросы после 401/403 автоматически не повторяй. Retry допустим только если стабильный idempotency key создан до первого запроса и без изменений используется при каждой попытке.
+
+Tracked `data/users.json` содержит только placeholder credentials. Реальные credentials загружай из ignored/mounted data или через environment-specific secret mechanism.
+
+Значения `setupTimeout` и `timeout` auth-запроса выбирай по числу пользователей, последовательной преавторизации и auth SLO конкретного проекта. `setupTimeout` должен покрывать healthcheck, суммарное время pre-auth и запас, а request `timeout` — допустимую длительность одной попытки; универсальных значений у framework нет.
 
 Полный пример: `tests/example-auth.test.js`
 

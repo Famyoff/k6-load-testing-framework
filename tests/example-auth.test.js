@@ -63,6 +63,16 @@ function authorize(username, password, envConfig) {
   };
 }
 
+function applySessionCookies(session) {
+  if (!session.cookies) return;
+
+  const jar = http.cookieJar();
+  Object.keys(session.cookies).forEach(function (name) {
+    const cookie = session.cookies[name][0];
+    if (cookie) jar.set(env.baseUrl, name, cookie.value);
+  });
+}
+
 // --- Lifecycle ---
 
 export function setup() {
@@ -86,16 +96,18 @@ export default function (data) {
   let session = getValidSession(
     user.username, data.sessions, env, authorize, user.password
   );
+  applySessionCookies(session);
 
   /**
    * Вспомогательная функция: обработка 401/403 с обновлением текущей сессии.
-   * Возвращает true если retry нужен, false если нет.
+   * Возвращает true, если сессия обновлена.
    */
-  function tryRefreshSession(res) {
+  function refreshSession(res) {
     if (res.status === 401 || res.status === 403) {
       const newSession = handleAuthError(res, user.username, user.password, env, authorize);
       if (newSession) {
         session = newSession;
+        applySessionCookies(session);
         return true;
       }
     }
@@ -114,7 +126,7 @@ export default function (data) {
     });
 
     // Обработка ошибки авторизации
-    if (tryRefreshSession(res)) {
+    if (refreshSession(res)) {
       const retryHeaders = getBaseHeaders(session.token, { withContentType: false });
       const retryRes = http.get(`${env.baseUrl}/api/v1/data`, {
         headers: retryHeaders,
@@ -142,17 +154,8 @@ export default function (data) {
       },
     });
 
-    // Обработка ошибки авторизации (аналогично первому group)
-    if (tryRefreshSession(res)) {
-      const retryHeaders = getBaseHeaders(session.token);
-      const retryRes = http.post(`${env.baseUrl}/api/v1/records`, payload, {
-        headers: retryHeaders,
-        tags: { name: 'POST /api/v1/records', endpoint: '/api/v1/records' },
-      });
-      checkResponse(retryRes, 201, 'POST /api/v1/records');
-    } else {
-      checkResponse(res, 201, 'POST /api/v1/records');
-    }
+    checkResponse(res, 201, 'POST /api/v1/records');
+    refreshSession(res);
   });
 
   // Think time: имитирует паузу пользователя между действиями.
