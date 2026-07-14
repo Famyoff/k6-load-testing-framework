@@ -1,6 +1,8 @@
-# k6 output
-reports/
-allure-results/
+# k6 output (сами папки коммитятся через .gitkeep — k6 не умеет их создавать)
+reports/*
+!reports/.gitkeep
+allure-results/*
+!allure-results/.gitkeep
 
 # OS
 .DS_Store
