@@ -160,7 +160,12 @@ export const options = Object.assign(getK6OptionsWithEnv(), {
 
 ```js
 import http from 'k6/http';
-import { preAuthenticateUsers, getValidSession } from '../utils/auth-store.js';
+import { check } from 'k6';
+import {
+  applySessionCookies,
+  preAuthenticateUsers,
+  getValidSession,
+} from '../utils/auth-store.js';
 
 export function setup() {
   return { sessions: preAuthenticateUsers(env, users, authorize) };
@@ -168,10 +173,8 @@ export function setup() {
 
 export default function (data) {
   const session = getValidSession(user.username, data.sessions, env, authorize, user.password);
-  Object.keys(session.cookies || {}).forEach(function (name) {
-    const cookie = session.cookies[name][0];
-    if (cookie) http.cookieJar().set(env.baseUrl, name, cookie.value);
-  });
+  if (!check(session, { 'AUTH /session: available': (value) => value !== null })) return;
+  applySessionCookies(session, http.cookieJar(), env.baseUrl);
   const headers = getBaseHeaders(session.token);
   // ... запросы с headers
 }
@@ -210,6 +213,7 @@ Tracked `data/users.json` содержит только placeholder credentials.
 **Статус тест-кейса** определяется по checks самого сценария, если run-wide status не `broken`, non-check threshold не провален и нет unmatched failed check: часть имени до « — »
 (`GET /station_data`) сопоставляется с именами checks (`GET /station_data: status 200`).
 Поэтому имя сценария и `name` в `checkResponse()` должны начинаться одинаково.
+Часть `METHOD /path` должна быть уникальна среди `scenarios`, даже если описания после `—` различаются.
 Если подходящих checks нет — берётся общий статус прогона.
 
 ### Самопроверка фреймворка

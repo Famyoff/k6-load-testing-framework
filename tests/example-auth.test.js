@@ -15,16 +15,20 @@
  */
 
 import http from 'k6/http';
-import { group, sleep } from 'k6';
+import { check, group } from 'k6';
 import { SharedArray } from 'k6/data';
 import { getEnvironment } from '../config/environments.js';
 import { getK6OptionsWithEnv } from '../config/profiles.js';
 import { checkResponse } from '../utils/check-response.js';
 import { getBaseHeaders } from '../utils/base-headers.js';
 import { healthcheck } from '../utils/healthcheck.js';
-import { preAuthenticateUsers, getValidSession, handleAuthError } from '../utils/auth-store.js';
+import {
+  applySessionCookies,
+  preAuthenticateUsers,
+  getValidSession,
+  handleAuthError,
+} from '../utils/auth-store.js';
 import { generateSummary } from '../utils/handle-summary.js';
-// import { randomIntBetween } from 'https://jslib.k6.io/k6-utils/1.2.0/index.js';
 
 // --- Конфигурация ---
 
@@ -63,16 +67,6 @@ function authorize(username, password, envConfig) {
   };
 }
 
-function applySessionCookies(session) {
-  if (!session.cookies) return;
-
-  const jar = http.cookieJar();
-  Object.keys(session.cookies).forEach(function (name) {
-    const cookie = session.cookies[name][0];
-    if (cookie) jar.set(env.baseUrl, name, cookie.value);
-  });
-}
-
 // --- Lifecycle ---
 
 export function setup() {
@@ -96,7 +90,8 @@ export default function (data) {
   let session = getValidSession(
     user.username, data.sessions, env, authorize, user.password
   );
-  applySessionCookies(session);
+  if (!check(session, { 'AUTH /session: available': (value) => value !== null })) return;
+  applySessionCookies(session, http.cookieJar(), env.baseUrl);
 
   /**
    * Вспомогательная функция: обработка 401/403 с обновлением текущей сессии.
@@ -107,7 +102,7 @@ export default function (data) {
       const newSession = handleAuthError(res, user.username, user.password, env, authorize);
       if (newSession) {
         session = newSession;
-        applySessionCookies(session);
+        applySessionCookies(session, http.cookieJar(), env.baseUrl);
         return true;
       }
     }
@@ -157,11 +152,6 @@ export default function (data) {
     checkResponse(res, 201, 'POST /api/v1/records');
     refreshSession(res);
   });
-
-  // Think time: имитирует паузу пользователя между действиями.
-  // Используй для: load (realistic), soak (деградация со временем)
-  // НЕ используй для: stress, spike (нужна максимальная нагрузка)
-  // sleep(randomIntBetween(1, 3));
 }
 
 // --- Отчётность ---

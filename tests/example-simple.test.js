@@ -12,12 +12,10 @@
  */
 
 import http from 'k6/http';
-import { sleep } from 'k6';
 import { getEnvironment } from '../config/environments.js';
 import { getK6OptionsWithEnv } from '../config/profiles.js';
 import { checkResponse } from '../utils/check-response.js';
 import { generateSummary } from '../utils/handle-summary.js';
-// import { randomIntBetween } from 'https://jslib.k6.io/k6-utils/1.2.0/index.js';
 
 // --- Конфигурация ---
 
@@ -45,11 +43,6 @@ export default function () {
   });
 
   checkResponse(res, 200, 'GET /api/v1/health');
-
-  // Think time: имитирует паузу пользователя между действиями.
-  // Используй для: load (realistic), soak (деградация со временем)
-  // НЕ используй для: stress, spike (нужна максимальная нагрузка)
-  // sleep(randomIntBetween(1, 3));
 }
 
 // --- Отчётность ---

@@ -39,7 +39,7 @@ const vuSessionCache = new Map();
 export function preAuthenticateUsers(env, users, authorizeFn) {
   validatePreAuthInput(users, authorizeFn);
 
-  const sessions = {};
+  const sessions = Object.create(null);
   let failCount = 0;
   let lastError = '';
 
@@ -76,7 +76,7 @@ export function preAuthenticateUsers(env, users, authorizeFn) {
  * @param {object} env - Конфигурация окружения
  * @param {Function} authorizeFn - Функция авторизации для refresh
  * @param {string} password - Пароль пользователя
- * @returns {object} Валидная сессия { token, cookies }
+ * @returns {object|null} Валидная сессия { token, cookies } или null
  */
 export function getValidSession(username, setupSessions, env, authorizeFn, password) {
   validateAuthorizeFn(authorizeFn);
@@ -89,7 +89,9 @@ export function getValidSession(username, setupSessions, env, authorizeFn, passw
   }
 
   // Проверяем сессию из setup() (пропускаем жёстко истёкшие)
-  const setupSession = setupSessions[username];
+  const setupSession = Object.prototype.hasOwnProperty.call(setupSessions, username)
+    ? setupSessions[username]
+    : null;
   if (isValidSession(setupSession) && !isSessionExpiring(setupSession.createdAt)) {
     vuSessionCache.set(username, setupSession);
     return setupSession;
@@ -108,9 +110,36 @@ export function getValidSession(username, setupSessions, env, authorizeFn, passw
       vuSessionCache.set(username, setupSession);
       return setupSession;
     }
-    // Пустой fallback — не кэшируем, чтобы retry происходил на каждой итерации
-    console.warn(`No valid session for ${username} — using empty fallback. Requests will likely fail.`);
-    return { token: '', cookies: null, createdAt: 0 };
+    console.warn(`No valid session for ${username}.`);
+    return null;
+  }
+}
+
+export function applySessionCookies(session, jar, baseUrl) {
+  if (!session || !session.cookies) return;
+
+  for (const name of Object.keys(session.cookies)) {
+    const cookies = session.cookies[name];
+    if (!Array.isArray(cookies)) continue;
+
+    for (const cookie of cookies) {
+      if (!cookie || cookie.value === undefined) continue;
+      const options = {};
+      for (const field of ['domain', 'path', 'max_age', 'secure', 'http_only']) {
+        if (cookie[field] !== undefined) options[field] = cookie[field];
+      }
+      if (
+        (typeof cookie.expires === 'number' && cookie.expires > 0) ||
+        typeof cookie.expires === 'string'
+      ) {
+        const expires = new Date(cookie.expires);
+        const year = expires.getUTCFullYear();
+        if (Number.isFinite(expires.getTime()) && year >= 0 && year <= 9999) {
+          options.expires = expires.toUTCString();
+        }
+      }
+      jar.set(baseUrl, cookie.name || name, cookie.value, options);
+    }
   }
 }
 

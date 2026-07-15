@@ -43,7 +43,8 @@ function validateSummaryInput(data, config) {
   if (!isNonEmptyString(config.env)) invalid('config.env');
   if (!Array.isArray(config.scenarios) || config.scenarios.length === 0) invalid('config.scenarios');
 
-  const names = {};
+  const names = Object.create(null);
+  const identities = Object.create(null);
   for (let i = 0; i < config.scenarios.length; i++) {
     const scenario = config.scenarios[i];
     const path = `config.scenarios[${i}]`;
@@ -53,6 +54,9 @@ function validateSummaryInput(data, config) {
     }
     if (names[scenario.name]) invalid(`${path}.name`);
     names[scenario.name] = true;
+    const identity = scenario.name.split(' \u2014 ')[0].trim();
+    if (identities[identity]) invalid(`${path}.name`);
+    identities[identity] = true;
     if (!isNonEmptyString(scenario.suite)) invalid(`${path}.suite`);
     if (scenario.subSuite !== undefined && !isNonEmptyString(scenario.subSuite)) {
       invalid(`${path}.subSuite`);

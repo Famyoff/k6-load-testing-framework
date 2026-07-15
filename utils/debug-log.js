@@ -14,7 +14,7 @@
 export function debugLog(message, data) {
   if (__ENV.DEBUG !== 'true') return;
 
-  const prefix = `[DEBUG] ${sanitizeMessage(message)}`;
+  const prefix = `[DEBUG] ${sanitizeUrls(message)}`;
   const output = limit(data === undefined ? prefix : `${prefix} ${serialize(data)}`);
   console.log(output);
   return output;
@@ -35,9 +35,37 @@ function serialize(value) {
   }
 }
 
-function sanitizeMessage(message) {
+const HIERARCHICAL_URL = /((?:https?|wss?):\/\/|\/\/)([^\s"'`<>]*)/gi;
+const SCHEMELESS_USERINFO = /(^|[\s"'`(<>{}\[\],;=|&])[^\s"'`<>:@/]+:[^\s"'`<>@/]+@(?=[^\s"'`<>/?#]+(?:\/|[?#]|$))/g;
+const URL_SUFFIX = /(^|[\s"'`(<>{}\[\],;=:|&])([^\s"'`<>?#]*)([?#][^\s"'`<>]+)/g;
+
+function sanitizeUrls(value, stripSuffix) {
   try {
-    return String(message).replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, '$1');
+    let text = String(value);
+    if (stripSuffix) {
+      const suffix = text.search(/[?#]/);
+      if (suffix !== -1) text = text.slice(0, suffix);
+    }
+    text = text.replace(HIERARCHICAL_URL, function (_, prefix, reference) {
+      const suffix = reference.search(/[?#]/);
+      const safeReference = suffix === -1 ? reference : reference.slice(0, suffix);
+      const slash = safeReference.indexOf('/');
+      const authority = slash === -1 ? safeReference : safeReference.slice(0, slash);
+      const path = slash === -1 ? '' : safeReference.slice(slash);
+      const at = authority.lastIndexOf('@');
+      return prefix + (at === -1 ? authority : authority.slice(at + 1)) + path;
+    });
+    text = text.replace(SCHEMELESS_USERINFO, '$1');
+    return text.replace(URL_SUFFIX, function (match, boundary, reference, suffix) {
+      const looksLikeUrl =
+        reference.indexOf('/') !== -1 ||
+        reference.indexOf('.') !== -1 ||
+        reference.indexOf(':') !== -1 ||
+        reference.endsWith('=') ||
+        (suffix[0] === '?' && suffix.indexOf('=') !== -1) ||
+        (reference === '' && boundary.trim() !== '');
+      return looksLikeUrl ? boundary + reference : match;
+    });
   } catch (e) {
     return '[UNREADABLE]';
   }
@@ -53,11 +81,11 @@ function limit(value) {
 function sanitize(value, key, depth, state) {
   if (SENSITIVE_KEY.test(key)) return '[REDACTED]';
   if (key.toLowerCase().endsWith('url') && typeof value === 'string') {
-    return value.split(/[?#]/, 1)[0];
+    return sanitizeUrls(value, true);
   }
   if (value === null || typeof value === 'boolean') return value;
   if (typeof value === 'string') {
-    const sanitized = sanitizeMessage(value);
+    const sanitized = sanitizeUrls(value);
     return sanitized.length <= MAX_STRING_LENGTH
       ? sanitized
       : `${sanitized.slice(0, MAX_STRING_LENGTH)}...[TRUNCATED]`;

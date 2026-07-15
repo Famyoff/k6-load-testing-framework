@@ -1,14 +1,27 @@
 import { check } from 'k6';
+import http from 'k6/http';
 import { Rate, Trend } from 'k6/metrics';
 import { generateSummary } from '../utils/handle-summary.js';
 import { getK6OptionsWithEnv } from '../config/profiles.js';
 import { getBaseHeaders } from '../utils/base-headers.js';
-import { preAuthenticateUsers, getValidSession, handleAuthError } from '../utils/auth-store.js';
+import {
+  applySessionCookies,
+  preAuthenticateUsers,
+  getValidSession,
+  handleAuthError,
+} from '../utils/auth-store.js';
 import { debugLog } from '../utils/debug-log.js';
 import { healthcheck, isHealthyStatus } from '../utils/healthcheck.js';
 
 const selfcheckCase = __ENV.SELFCHECK_CASE || 'pass';
-const selfcheckCases = ['pass', 'failed-check', 'failed-threshold', 'prefix-isolation', 'invalid-config'];
+const selfcheckCases = [
+  'pass',
+  'failed-check',
+  'failed-threshold',
+  'prefix-isolation',
+  'invalid-config',
+  'auth-refresh-failure',
+];
 if (selfcheckCases.indexOf(selfcheckCase) === -1) {
   throw new Error(`Unknown SELFCHECK_CASE: ${selfcheckCase}`);
 }
@@ -17,7 +30,9 @@ export const options = {
   vus: 1,
   iterations: 1,
   thresholds:
-    selfcheckCase === 'pass' || selfcheckCase === 'failed-check'
+    selfcheckCase === 'pass' ||
+    selfcheckCase === 'failed-check' ||
+    selfcheckCase === 'auth-refresh-failure'
       ? { checks: ['rate==1'] }
       : selfcheckCase === 'failed-threshold'
         ? { selfcheck_threshold: ['avg<1'] }
@@ -25,6 +40,7 @@ export const options = {
 };
 
 const scenarios = [{ name: 'GET /api/ok — self-check', suite: 'Self-check' }];
+const authScenarios = [{ name: 'AUTH /session — available session', suite: 'Self-check' }];
 const prefixScenarios = [
   { name: 'GET /api/data — exact prefix', suite: 'Self-check' },
   { name: 'GET /api/data/extra — longer prefix', suite: 'Self-check' },
@@ -33,7 +49,9 @@ const prefixScenarios = [
 const runtimeScenarios =
   selfcheckCase === 'prefix-isolation' || selfcheckCase === 'failed-threshold'
     ? prefixScenarios
-    : scenarios;
+    : selfcheckCase === 'auth-refresh-failure'
+      ? authScenarios
+      : scenarios;
 const ignoredChecksMetric = new Rate('checks_custom');
 const thresholdMetric = new Trend('selfcheck_threshold');
 
@@ -88,86 +106,103 @@ function validateDebugAndHealthBoundaries() {
   __ENV.DEBUG = 'false';
   debugLog('disabled', unreadable);
   assert(reads === 0, 'DEBUG=false serialized payload');
+  __ENV.DEBUG = 'true';
+
+  const cyclic = {
+    url: 'https://url-user:url-password@example.test/path?query-value#fragment-value',
+    opaqueUrl: 'urn:opaque?opaque-query#opaque-fragment',
+    Authorization: 'bearer-secret',
+    accessToken: 'token-secret',
+    clientSecret: 'client-secret',
+    'Set-Cookie': 'set-cookie-secret',
+    nested: {
+      password: 'password-secret',
+      cookieValue: 'cookie-secret',
+      body: 'response-body-secret',
+    },
+    bigint: BigInt(42),
+    unreadable,
+    large: 'x'.repeat(10000),
+  };
+  cyclic.self = cyclic;
+  cyclic.largeList = [];
+  for (let index = 0; index < 100; index++) cyclic.largeList.push('y'.repeat(100));
+
+  const output = debugLog('boundary', cyclic);
+  assert(output.length <= 4096, 'debug output is not bounded');
+  assert(output.indexOf('https://example.test/path') !== -1, 'sanitized URL is missing');
+  assert(output.indexOf('urn:opaque') !== -1, 'unknown URL value changed');
+  for (const value of [
+    'url-user',
+    'url-password',
+    'query-value',
+    'fragment-value',
+    'opaque-query',
+    'opaque-fragment',
+    'bearer-secret',
+    'token-secret',
+    'client-secret',
+    'set-cookie-secret',
+    'password-secret',
+    'cookie-secret',
+    'response-body-secret',
+  ]) {
+    assert(output.indexOf(value) === -1, `debug output leaked ${value}`);
+  }
+  for (const marker of [
+    '[REDACTED]',
+    '[CIRCULAR]',
+    '[BigInt: 42]',
+    '[UNREADABLE]',
+    '[TRUNCATED]',
+  ]) {
+    assert(output.indexOf(marker) !== -1, `debug output is missing ${marker}`);
+  }
+
+  const urlCases = [
+    ['http=(http://http-user:http-password@example.test/path?http-query#http-fragment)', 'http://example.test/path'],
+    ['https="https://https-user:https-password@example.test/path?https-query#https-fragment"', 'https://example.test/path'],
+    ['credentials=https://credential-user:credential-password@example.test/path', 'https://example.test/path'],
+    ['ws:[ws://ws-user:ws-password@example.test/socket?ws-query#ws-fragment]', 'ws://example.test/socket'],
+    ["wss='wss://wss-user:wss-password@example.test/socket?wss-query#wss-fragment'", 'wss://example.test/socket'],
+    ['protocol|//protocol-user:protocol-password@example.test/path?protocol-query#protocol-fragment,', '//example.test/path'],
+    ['root&/root/path?root-query#root-fragment;', '/root/path'],
+    ['path=relative/path?path-query#path-fragment,', 'relative/path'],
+    ['dot=(../relative/path?dot-query#dot-fragment)', '../relative/path'],
+    ['dotted|api.example.com/path?dotted-query#dotted-fragment,', 'api.example.com/path'],
+    ['dotted-amp&edge.example.org?amp-query#amp-fragment;', 'edge.example.org'],
+    ['ipv4=127.0.0.1:8080/path?ipv4-query#ipv4-fragment', '127.0.0.1:8080/path'],
+    ['localhost=localhost:8080/path?local-query#local-fragment', 'localhost:8080/path'],
+    ['unicode=сервис.рф/path?unicode-query#unicode-fragment', 'сервис.рф/path'],
+    ['userinfo=user:password@api.example.com/path?userinfo-query', 'api.example.com/path'],
+    ['query=?query-only#query-fragment', 'query='],
+  ];
+  for (const [input, expected] of urlCases) {
+    const sanitized = debugLog(`url-case ${input}`);
+    assert(sanitized.indexOf(expected) !== -1, `URL reference changed: ${input}`);
+    for (const marker of ['-user', '-password', '-query', '-fragment', 'query-only']) {
+      assert(sanitized.indexOf(marker) === -1, `URL reference leaked ${marker}: ${input}`);
+    }
+  }
+  const prose = debugLog('request failed: issue #42, retry? no');
+  assert(prose.indexOf('issue #42, retry? no') !== -1, 'non-URL debug text changed');
+
+  const sparse = [];
+  sparse[10000] = 'sparse-tail';
+  const sparseOutput = debugLog('sparse', sparse);
+  assert(sparseOutput.indexOf('sparse-tail') !== -1, 'sparse array was expanded');
+
+  const prototype = {};
+  for (let index = 0; index <= 100; index++) prototype[`inherited${index}`] = index;
+  const inherited = Object.create(prototype);
+  inherited.own = 'value';
+  assert(
+    debugLog('inherited', inherited).indexOf('[MAX_ITEMS]') !== -1,
+    'inherited properties bypassed traversal limit'
+  );
+
   if (previousDebug === undefined) delete __ENV.DEBUG;
   else __ENV.DEBUG = previousDebug;
-
-  if (previousDebug === 'true') {
-    const cyclic = {
-      url: 'https://example.test/path?token=query-secret#fragment-secret',
-      Authorization: 'bearer-secret',
-      accessToken: 'token-secret',
-      clientSecret: 'client-secret',
-      'Set-Cookie': 'set-cookie-secret',
-      error: 'GET https://example.test/error?error-secret#fragment failed',
-      nested: {
-        password: 'password-secret',
-        cookieValue: 'cookie-secret',
-        body: 'response-body-secret',
-      },
-      bigint: BigInt(42),
-      unreadable,
-      large: 'x'.repeat(10000),
-    };
-    cyclic.self = cyclic;
-    cyclic.largeList = [];
-    for (let index = 0; index < 100; index++) cyclic.largeList.push('y'.repeat(100));
-
-    const output = debugLog('boundary', cyclic);
-
-    assert(output.length <= 4096, 'debug output is not bounded');
-    assert(output.indexOf('https://example.test/path') !== -1, 'sanitized URL is missing');
-    for (const value of [
-      'query-secret',
-      'fragment-secret',
-      'bearer-secret',
-      'token-secret',
-      'client-secret',
-      'set-cookie-secret',
-      'error-secret',
-      'password-secret',
-      'cookie-secret',
-      'response-body-secret',
-    ]) {
-      assert(output.indexOf(value) === -1, `debug output leaked ${value}`);
-    }
-    for (const marker of [
-      '[REDACTED]',
-      '[CIRCULAR]',
-      '[BigInt: 42]',
-      '[UNREADABLE]',
-      '[TRUNCATED]',
-    ]) {
-      assert(output.indexOf(marker) !== -1, `debug output is missing ${marker}`);
-    }
-
-    const rootUrl = debugLog(
-      'root-url',
-      'https://example.test/root?root-secret#fragment'
-    );
-    assert(rootUrl.indexOf('root-secret') === -1, 'root URL leaked query');
-
-    const sparse = [];
-    sparse[10000] = 'sparse-tail';
-    const sparseOutput = debugLog('sparse', sparse);
-    assert(sparseOutput.indexOf('sparse-tail') !== -1, 'sparse array was expanded');
-
-    const prototype = {};
-    for (let index = 0; index <= 100; index++) prototype[`inherited${index}`] = index;
-    const inherited = Object.create(prototype);
-    inherited.own = 'value';
-    assert(
-      debugLog('inherited', inherited).indexOf('[MAX_ITEMS]') !== -1,
-      'inherited properties bypassed traversal limit'
-    );
-  }
-
-  const messageOutput = debugLog(
-    `GET https://example.test/path?token=message-secret#fragment ${'x'.repeat(10000)}`
-  );
-  if (previousDebug === 'true') {
-    assert(messageOutput.length <= 4096, 'debug message is not bounded');
-    assert(messageOutput.indexOf('message-secret') === -1, 'debug message leaked URL query');
-  }
 
   assert(isHealthyStatus(200), 'health status 200 was rejected');
   assert(isHealthyStatus(399), 'health status 399 was rejected');
@@ -304,7 +339,7 @@ function validateAuthState() {
     { 'invalid-fallback': { token: 'token', createdAt: NaN } },
     () => null
   );
-  assert(invalidFallback.token === '' && invalidFallback.createdAt === 0, 'invalid fallback was selected');
+  assert(invalidFallback === null, 'invalid fallback was selected');
 
   assertError(() => resolve('invalid-authorize', {}, null), 'authorizeFn');
   assertError(() => handleAuthError({ status: 401 }, 'user', 'secret', {}, null), 'authorizeFn');
@@ -523,6 +558,16 @@ function validateInvalidSummaries() {
     [syntheticData, validConfig({ scenarios: [{ name: scenarios[0].name, suite: ' ' }] }), 'config.scenarios[0].suite'],
     [syntheticData, validConfig({ scenarios: [{ name: scenarios[0].name, suite: 'Self-check', subSuite: '' }] }), 'config.scenarios[0].subSuite'],
     [syntheticData, validConfig({ scenarios: [scenarios[0], scenarios[0]] }), 'config.scenarios[1].name'],
+    [
+      syntheticData,
+      validConfig({
+        scenarios: [
+          scenarios[0],
+          { name: 'GET /api/ok — another description', suite: 'Self-check' },
+        ],
+      }),
+      'config.scenarios[1].name',
+    ],
   ];
 
   for (const testCase of cases) assertInvalidSummary(testCase[0], testCase[1], testCase[2]);
@@ -646,16 +691,172 @@ function validateRuntimeSummary(data, files) {
     assert(byName[prefixScenarios[0].name].status === 'passed', 'exact prefix scenario did not pass');
     assert(byName[prefixScenarios[1].name].status === 'failed', 'longer prefix scenario did not fail');
     assert(byName[prefixScenarios[2].name].status === 'failed', 'colon prefix scenario did not fail');
-  } else if (selfcheckCase === 'failed-check' || selfcheckCase === 'failed-threshold') {
+  } else if (
+    selfcheckCase === 'failed-check' ||
+    selfcheckCase === 'failed-threshold' ||
+    selfcheckCase === 'auth-refresh-failure'
+  ) {
     assertAllResultsStatus(files, 'failed');
   } else {
     assertAllResultsStatus(files, 'passed');
   }
 }
 
-export default function () {
+export function setup() {
+  return {
+    prototypeSessions: preAuthenticateUsers(
+      {},
+      [{ username: '__proto__', password: 'secret' }],
+      () => ({ token: 'prototype-token' })
+    ),
+  };
+}
+
+function validateVuBoundaries(data) {
+  assert(
+    Object.prototype.hasOwnProperty.call(data.prototypeSessions, '__proto__'),
+    '__proto__ session was lost in setup transport'
+  );
+  let refreshCalls = 0;
+  const prototypeSession = getValidSession(
+    '__proto__',
+    data.prototypeSessions,
+    {},
+    () => {
+      refreshCalls++;
+      return { token: 'unexpected-refresh' };
+    },
+    'secret'
+  );
+  assert(
+    prototypeSession.token === 'prototype-token' && refreshCalls === 0,
+    '__proto__ setup session triggered refresh'
+  );
+
+  const jar = http.cookieJar();
+  const future = Date.now() + 60 * 60 * 1000;
+  applySessionCookies(
+    {
+      cookies: {
+        session: [
+          {
+            name: 'session',
+            value: 'root-cookie',
+            domain: 'example.test',
+            path: '/',
+            max_age: 3600,
+            http_only: true,
+          },
+          {
+            name: 'session',
+            value: 'private-cookie',
+            domain: 'example.test',
+            path: '/private',
+            expires: future,
+            secure: true,
+          },
+        ],
+        sentinel: [
+          { value: 'sentinel-zero', domain: 'example.test', path: '/', expires: 0 },
+        ],
+        negative: [
+          { value: 'sentinel-negative', domain: 'example.test', path: '/', expires: -1 },
+        ],
+        stringExpiry: [
+          {
+            name: 'string-expiry',
+            value: 'string-expiry',
+            domain: 'example.test',
+            path: '/',
+            expires: new Date(future).toUTCString(),
+          },
+        ],
+        isoExpiry: [
+          {
+            name: 'iso-expiry',
+            value: 'iso-expiry',
+            domain: 'example.test',
+            path: '/',
+            expires: new Date(future).toISOString(),
+          },
+        ],
+        outOfRangeExpiry: [
+          {
+            name: 'out-of-range-expiry',
+            value: 'out-of-range-expiry',
+            domain: 'example.test',
+            path: '/',
+            expires: 8640000000000000,
+          },
+        ],
+        'max-age': [
+          { name: 'max-age', value: 'active', domain: 'example.test', path: '/' },
+        ],
+        numericExpiry: [
+          { name: 'numeric-expiry', value: 'active', domain: 'example.test', path: '/' },
+        ],
+      },
+    },
+    jar,
+    'https://example.test/'
+  );
+  applySessionCookies(
+    {
+      cookies: {
+        'max-age': [
+          { name: 'max-age', value: 'deleted', domain: 'example.test', path: '/', max_age: -1 },
+        ],
+        numericExpiry: [
+          {
+            name: 'numeric-expiry',
+            value: 'deleted',
+            domain: 'example.test',
+            path: '/',
+            expires: Date.now() - 1000,
+          },
+        ],
+      },
+    },
+    jar,
+    'https://example.test/'
+  );
+  applySessionCookies({ token: 'bearer-only' }, jar, 'https://example.test/');
+
+  const publicCookies = jar.cookiesForURL('https://example.test/public');
+  const privateCookies = jar.cookiesForURL('https://example.test/private/item');
+  const insecureCookies = jar.cookiesForURL('http://example.test/private/item');
+  assert(
+    (publicCookies.session || []).length === 1 && publicCookies.session[0] === 'root-cookie',
+    'cookie path scope was lost'
+  );
+  assert(
+    (privateCookies.session || []).indexOf('root-cookie') !== -1 &&
+      privateCookies.session.indexOf('private-cookie') !== -1,
+    'duplicate scoped cookie was lost'
+  );
+  assert(
+    !insecureCookies.session || insecureCookies.session.indexOf('private-cookie') === -1,
+    'secure cookie option was lost'
+  );
+  assert(
+    (publicCookies.sentinel || [])[0] === 'sentinel-zero' &&
+      (publicCookies.negative || [])[0] === 'sentinel-negative',
+    'non-positive expires sentinel was not omitted'
+  );
+  assert((publicCookies['string-expiry'] || [])[0] === 'string-expiry', 'string expiry changed');
+  assert((publicCookies['iso-expiry'] || [])[0] === 'iso-expiry', 'ISO expiry was not normalized');
+  assert(
+    (publicCookies['out-of-range-expiry'] || [])[0] === 'out-of-range-expiry',
+    'out-of-range expiry was not omitted'
+  );
+  assert(!publicCookies['max-age'], 'negative max_age did not delete cookie');
+  assert(!publicCookies['numeric-expiry'], 'numeric past expiry did not delete cookie');
+}
+
+export default function (data) {
   ignoredChecksMetric.add(false);
   thresholdMetric.add(selfcheckCase === 'failed-threshold' ? 2 : 0);
+  validateVuBoundaries(data);
 
   if (selfcheckCase === 'prefix-isolation') {
     check(true, { 'GET /api/data: status 200': (value) => value });
@@ -667,6 +868,15 @@ export default function () {
     check(true, { 'GET /api/data:archive: status 200': (value) => value });
   } else if (selfcheckCase === 'failed-check') {
     check(false, { 'GET /api/unmatched: deliberate failure': (value) => value });
+  } else if (selfcheckCase === 'auth-refresh-failure') {
+    const session = getValidSession(
+      'auth-refresh-failure',
+      {},
+      {},
+      () => null,
+      'secret'
+    );
+    check(session, { 'AUTH /session: available': (value) => value !== null });
   } else {
     check(true, { 'GET /api/ok: status 200': (value) => value });
   }
