@@ -4,6 +4,9 @@ reports/*
 allure-results/*
 !allure-results/.gitkeep
 
+data/*.local.json
+data/**/*.local.json
+
 # OS
 .DS_Store
 Thumbs.db

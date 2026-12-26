@@ -1,6 +1,6 @@
-/**
- * Базовые HTTP-заголовки.
- */
+export function isValidToken(token) {
+  return typeof token === 'string' && /^[\x21-\x7e]+$/.test(token);
+}
 
 /**
  * Возвращает объект с базовыми заголовками.
@@ -11,7 +11,7 @@
  * @returns {object} Заголовки для передачи в k6 http.get/post params
  */
 export function getBaseHeaders(token, opts) {
-  if (token !== undefined && (typeof token !== 'string' || token === '' || /\s/.test(token))) {
+  if (token !== undefined && !isValidToken(token)) {
     throw new Error('getBaseHeaders: invalid token');
   }
 

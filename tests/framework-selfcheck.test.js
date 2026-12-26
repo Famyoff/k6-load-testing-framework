@@ -1,14 +1,17 @@
-import { check } from 'k6';
+import { check, group } from 'k6';
 import http from 'k6/http';
 import { Rate, Trend } from 'k6/metrics';
 import { generateSummary } from '../utils/handle-summary.js';
+import { htmlReport } from '../reporter/k6-reporter.bundle.js';
 import { getK6OptionsWithEnv } from '../config/profiles.js';
+import { getEnvironment, requireTarget } from '../config/environments.js';
 import { getBaseHeaders } from '../utils/base-headers.js';
 import {
   applySessionCookies,
   preAuthenticateUsers,
   getValidSession,
   handleAuthError,
+  invalidateSession,
 } from '../utils/auth-store.js';
 import { debugLog } from '../utils/debug-log.js';
 import { healthcheck, isHealthyStatus } from '../utils/healthcheck.js';
@@ -18,7 +21,15 @@ const selfcheckCases = [
   'pass',
   'failed-check',
   'failed-threshold',
+  'failed-check-threshold',
+  'mixed-failures',
+  'checks-threshold-with-fails',
+  'missing-check',
+  'no-checks',
+  'no-checks-no-threshold',
   'prefix-isolation',
+  'threshold-isolation',
+  'threshold-literals',
   'invalid-config',
   'auth-refresh-failure',
 ];
@@ -26,32 +37,53 @@ if (selfcheckCases.indexOf(selfcheckCase) === -1) {
   throw new Error(`Unknown SELFCHECK_CASE: ${selfcheckCase}`);
 }
 
+const checkIsolation = selfcheckCase === 'threshold-isolation' || selfcheckCase === 'threshold-literals';
+const thresholds = {
+  'failed-check-threshold': { checks: ['rate<1'] },
+  'mixed-failures': { checks: ['rate==1'], 'checks{route:extra}': ['rate<1'] },
+  'checks-threshold-with-fails': { 'checks{route:extra}': ['rate<0.5'] },
+  'failed-threshold': { selfcheck_threshold: ['avg<1'] },
+  'prefix-isolation': {},
+  'threshold-isolation': { checks: ['rate==1'] },
+  'threshold-literals': {
+    checks: [
+      'rate===1',
+      'rate>=9e-1',
+      'rate==1e0',
+      'rate>=1.',
+      'rate>=+0.9',
+      'rate>=9_0e-2',
+      'rate==0x1p0',
+      'rate>0x1.8p-1',
+    ],
+    'checks{route:extra}': ['rate!=0'],
+  },
+  'missing-check': { 'checks{check:absent}': ['rate==1'] },
+  'no-checks-no-threshold': {},
+};
 export const options = {
   vus: 1,
   iterations: 1,
-  thresholds:
-    selfcheckCase === 'pass' ||
-    selfcheckCase === 'failed-check' ||
-    selfcheckCase === 'auth-refresh-failure'
-      ? { checks: ['rate==1'] }
-      : selfcheckCase === 'failed-threshold'
-        ? { selfcheck_threshold: ['avg<1'] }
-        : {},
+  thresholds: thresholds[selfcheckCase] || { checks: ['rate==1'] },
 };
 
 const scenarios = [{ name: 'GET /api/ok — self-check', suite: 'Self-check' }];
 const authScenarios = [{ name: 'AUTH /session — available session', suite: 'Self-check' }];
+const missingScenarios = [...scenarios, { name: 'GET / — not executed', suite: 'Self-check' }];
 const prefixScenarios = [
   { name: 'GET /api/data — exact prefix', suite: 'Self-check' },
   { name: 'GET /api/data/extra — longer prefix', suite: 'Self-check' },
   { name: 'GET /api/data:archive — colon boundary', suite: 'Self-check' },
 ];
 const runtimeScenarios =
-  selfcheckCase === 'prefix-isolation' || selfcheckCase === 'failed-threshold'
+  checkIsolation ||
+  ['prefix-isolation', 'failed-threshold', 'mixed-failures', 'checks-threshold-with-fails'].includes(selfcheckCase)
     ? prefixScenarios
     : selfcheckCase === 'auth-refresh-failure'
       ? authScenarios
-      : scenarios;
+      : selfcheckCase === 'missing-check'
+        ? missingScenarios
+        : scenarios;
 const ignoredChecksMetric = new Rate('checks_custom');
 const thresholdMetric = new Trend('selfcheck_threshold');
 
@@ -107,6 +139,18 @@ function validateDebugAndHealthBoundaries() {
   debugLog('disabled', unreadable);
   assert(reads === 0, 'DEBUG=false serialized payload');
   __ENV.DEBUG = 'true';
+  const secrets = debugLog('headers', {
+    'X-API-Key': 'header-leak',
+    api_key: 'field-leak',
+    'https://u:key-leak@example.test/path?q=query-leak': true,
+    url: "https://a:p'ass-leak@example.test/health?q=query-leak",
+    get password() {
+      reads++;
+      return 'getter-leak';
+    },
+  });
+  assert(reads === 0 && !secrets.includes('-leak'), 'sensitive property was read or exposed');
+  assert(secrets.includes('https://example.test/health'), 'login URL lost its host or path');
 
   const cyclic = {
     url: 'https://url-user:url-password@example.test/path?query-value#fragment-value',
@@ -160,30 +204,131 @@ function validateDebugAndHealthBoundaries() {
   }
 
   const urlCases = [
-    ['http=(http://http-user:http-password@example.test/path?http-query#http-fragment)', 'http://example.test/path'],
-    ['https="https://https-user:https-password@example.test/path?https-query#https-fragment"', 'https://example.test/path'],
-    ['credentials=https://credential-user:credential-password@example.test/path', 'https://example.test/path'],
-    ['ws:[ws://ws-user:ws-password@example.test/socket?ws-query#ws-fragment]', 'ws://example.test/socket'],
-    ["wss='wss://wss-user:wss-password@example.test/socket?wss-query#wss-fragment'", 'wss://example.test/socket'],
-    ['protocol|//protocol-user:protocol-password@example.test/path?protocol-query#protocol-fragment,', '//example.test/path'],
-    ['root&/root/path?root-query#root-fragment;', '/root/path'],
-    ['path=relative/path?path-query#path-fragment,', 'relative/path'],
-    ['dot=(../relative/path?dot-query#dot-fragment)', '../relative/path'],
-    ['dotted|api.example.com/path?dotted-query#dotted-fragment,', 'api.example.com/path'],
-    ['dotted-amp&edge.example.org?amp-query#amp-fragment;', 'edge.example.org'],
-    ['ipv4=127.0.0.1:8080/path?ipv4-query#ipv4-fragment', '127.0.0.1:8080/path'],
-    ['localhost=localhost:8080/path?local-query#local-fragment', 'localhost:8080/path'],
-    ['unicode=сервис.рф/path?unicode-query#unicode-fragment', 'сервис.рф/path'],
-    ['userinfo=user:password@api.example.com/path?userinfo-query', 'api.example.com/path'],
+    ['http=(http://http-user:http-password@example.test/path?http-query#http-fragment)', 'http=(http://example.test/path)'],
+    ['https="https://https-user:https-password@example.test/path?https-query#https-fragment"', 'https="https://example.test/path"'],
+    ['credentials=https://credential-user:credential-password@example.test/path', 'credentials=https://example.test/path'],
+    ['ws:[ws://ws-user:ws-password@example.test/socket?ws-query#ws-fragment]', 'ws:[ws://example.test/socket]'],
+    ["wss='wss://wss-user:wss-password@example.test/socket?wss-query#wss-fragment'", "wss='wss://example.test/socket'"],
+    ['protocol|//protocol-user:protocol-password@example.test/path?protocol-query#protocol-fragment,', 'protocol|//example.test/path,'],
+    ['root&/root/path?root-query#root-fragment;', 'root&/root/path;'],
+    ['path=relative/path?path-query#path-fragment,', 'path=relative/path,'],
+    ['dot=(../relative/path?dot-query#dot-fragment)', 'dot=(../relative/path)'],
+    ['dotted|api.example.com/path?dotted-query#dotted-fragment,', 'dotted|api.example.com/path,'],
+    ['dotted-amp&edge.example.org?amp-query#amp-fragment;', 'dotted-amp&edge.example.org;'],
+    ['ipv4=127.0.0.1:8080/path?ipv4-query#ipv4-fragment', 'ipv4=127.0.0.1:8080/path'],
+    ['localhost=localhost:8080/path?local-query#local-fragment', 'localhost=localhost:8080/path'],
+    ['unicode=сервис.рф/path?unicode-query#unicode-fragment', 'unicode=сервис.рф/path'],
+    ['userinfo=user:password@api.example.com/path?userinfo-query', 'userinfo=api.example.com/path'],
     ['query=?query-only#query-fragment', 'query='],
+    ['qpass=https://qpass-user:pa?ss-password@example.test/health?qpass-query', 'qpass=https://example.test/health'],
+    ['hpass=https://hpass-user:pa#ss-password@example.test/health#hpass-fragment', 'hpass=https://example.test/health'],
+    ['dquote=https://dq-user:p"ass-password@example.test/health', 'dquote=https://example.test/health'],
+    ["adjacent='https://a.test/1','https://adj-user:adj-password@b.test/2?adj-query'", "adjacent='https://a.test/1','https://b.test/2'"],
+    ['emailq=https://example.test?email=leak-user@b.test', 'emailq=https://example.test'],
+    ['portq=https://api.example.com:8443?email=leak-user@private-customer.com', 'portq=https://api.example.com:8443'],
+    ['ipv6q=https://[::1]?email=leak-user@private-customer.com', 'ipv6q=https://[::1]'],
+    ['keylessq=https://api.example.com?leak-user@private-customer.com', 'keylessq=https://api.example.com'],
+    ['fragat=https://api.example.com#section@leak-fragment', 'fragat=https://api.example.com'],
+    ['bothat=https://both-user:both-password@api.test?email=a@domain.test&n=1', 'bothat=https://api.test'],
+    ['otp=https://h.test:443?otp=a@leak-otp', 'otp=https://h.test:443'],
+    ['k8sport=http://api-svc:8080?email=leak-user@corp.internal', 'k8sport=http://api-svc:8080'],
+    ['k8sfrag=http://api-svc#sec@secret.corp', 'k8sfrag=http://api-svc'],
+    ['fqdnq=https://example.test:8443?a@secret.corp/private/path', 'fqdnq=https://example.test:8443'],
+    ['fqdnfrag=https://example.test:8443#sec@secret.corp/private/path', 'fqdnfrag=https://example.test:8443'],
+    ['ipv6slash=https://[::1]?a@secret.corp/private/path', 'ipv6slash=https://[::1]'],
+    ['ipv6wrap=[item, https://[::1]/p?q=1]', 'ipv6wrap=[item, https://[::1]/p]'],
+    ['qpassboth=https://q-user:p?wd-password@api.internal?email=a@domain.test', 'qpassboth=https://api.internal'],
+    ['pgscheme=https://a.test/1,postgres://pg-user:pg-password@db.internal/app?ssl=1', 'pgscheme=https://a.test/1,postgres://db.internal/app'],
+    ['nested=Get "https://example.test/login?next=https://other.test/secret-path?token=leak-query": fail', 'nested=Get "https://example.test/login": fail'],
+    ['parenpass=(https://paren-user:pa)ss-password@h.test/api?paren-query=1)', 'parenpass=(https://h.test/api)'],
+    ['parencomma=(https://pc-user:pa),x-password@h.test/api?pc-query=1)', 'parencomma=(https://h.test/api)'],
+    ['json={"url":"https://json-user:json-password@example.test/health?json-query=1"}', 'json={"url":"https://example.test/health"}'],
+    ['bracket=[item, https://bracket-user:bracket-password@example.test/path?bracket-query=1]', 'bracket=[item, https://example.test/path]'],
+    ['commarel=https://a.test/1,//rel-user:rel-password@b.test/2?rel-query=1', 'commarel=https://a.test/1,//b.test/2'],
+    ['relparen=/api(id)#leak-fragment', 'relparen=/api(id)'],
+    ['ref=/page;a=b#access_token=CANARY', 'ref=/page;a=b'],
+    ['GET /items;v=2?private-query', 'GET /items;v=2'],
+    ['GET /api?id=o\'connor&token=CANARY', 'GET /api'],
+    ['request+//alice:CANARY@test.local/', 'request+//test.local/'],
+    ['https://foo:000080?email=u@hidden.example/next', 'https://foo:000080'],
+    ['https://host:?email=u@hidden.example/next', 'https://host:'],
+    ['(https://svc/file?sig=a(123),CANARY)', '(https://svc/file)'],
+    ['[https://svc/file?ids[]=a[1],CANARY]', '[https://svc/file]'],
   ];
   for (const [input, expected] of urlCases) {
     const sanitized = debugLog(`url-case ${input}`);
-    assert(sanitized.indexOf(expected) !== -1, `URL reference changed: ${input}`);
-    for (const marker of ['-user', '-password', '-query', '-fragment', 'query-only']) {
-      assert(sanitized.indexOf(marker) === -1, `URL reference leaked ${marker}: ${input}`);
+    assert(sanitized.indexOf(expected) !== -1, `URL reference changed: ${input} -> ${sanitized}`);
+    for (const marker of [
+      '-user',
+      '-password',
+      '-query',
+      '-fragment',
+      'query-only',
+      'pa?ss',
+      'pa#ss',
+      'pa)ss',
+      'private-customer.com',
+      'corp.internal',
+      'secret.corp',
+      'private/path',
+      'domain.test',
+      'leak-otp',
+      'other.test',
+      'secret-path',
+      'CANARY',
+      'hidden.example',
+    ]) {
+      assert(sanitized.indexOf(marker) === -1, `URL reference leaked ${marker}: ${input} -> ${sanitized}`);
     }
   }
+  const urlPropSpecial = debugLog('special-url', {
+    url: 'https://q-user:pa?ss-password@example.test/health?secret-query',
+    hashUrl: 'https://h-user:pa#ss-password@example.test/health#secret-fragment',
+    bothUrl: 'https://b-user:CANARY@api.test?email=a@domain.test&n=1',
+    portUrl: 'https://api.example.com:8443?email=alice@private-customer.com',
+    paddedUrl: 'http://127.0.0.1:000001?email=u@hidden.example/next',
+    k8sUrl: 'http://api-svc:8080?email=alice@corp.internal',
+    redirectUrl: 'https://a.test/1 -> https://u2:p2-secret@b.test/2?q=1',
+    callbackUrl: 'https://a.test/1,https://u3:p3-secret@b.test/3?q=2',
+    ampUrl: 'https://a.test/1&https://u4:p4-secret@b.test/4?q=3',
+  });
+  assert(
+    urlPropSpecial.includes('"url":"https://example.test/health"') &&
+      urlPropSpecial.includes('"hashUrl":"https://example.test/health"') &&
+      urlPropSpecial.includes('"bothUrl":"https://api.test"') &&
+      urlPropSpecial.includes('"portUrl":"https://api.example.com:8443"') &&
+      urlPropSpecial.includes('"paddedUrl":"http://127.0.0.1:000001"') &&
+      urlPropSpecial.includes('"k8sUrl":"http://api-svc:8080"') &&
+      urlPropSpecial.includes('"redirectUrl":"https://a.test/1 -> https://b.test/2"') &&
+      urlPropSpecial.includes('"callbackUrl":"https://a.test/1,https://b.test/3"') &&
+      urlPropSpecial.includes('"ampUrl":"https://a.test/1&https://b.test/4"') &&
+      !urlPropSpecial.includes('q-user') &&
+      !urlPropSpecial.includes('h-user') &&
+      !urlPropSpecial.includes('CANARY') &&
+      !urlPropSpecial.includes('private-customer.com') &&
+      !urlPropSpecial.includes('corp.internal') &&
+      !urlPropSpecial.includes('p2-secret') &&
+      !urlPropSpecial.includes('p3-secret') &&
+      !urlPropSpecial.includes('p4-secret') &&
+      !urlPropSpecial.includes('pa?ss') &&
+      !urlPropSpecial.includes('pa#ss'),
+    `URL field special cases failed: ${urlPropSpecial}`
+  );
+  const collidingKeys = debugLog('key-collision', {
+    ['k'.repeat(700)]: 'long-key-value',
+    'https://u1:p1@example.test/same?a=1': 'first',
+    'https://u2:p2@example.test/same?b=2': 'second',
+    __truncated__: 'reserved-key',
+  });
+  assert(
+    collidingKeys.includes('...[TRUNCATED]') &&
+      collidingKeys.includes('"first"') &&
+      collidingKeys.includes('"second"') &&
+      collidingKeys.includes('"reserved-key"') &&
+      !collidingKeys.includes('u1') &&
+      !collidingKeys.includes('u2'),
+    'debugLog key truncation or collision handling failed'
+  );
   const prose = debugLog('request failed: issue #42, retry? no');
   assert(prose.indexOf('issue #42, retry? no') !== -1, 'non-URL debug text changed');
 
@@ -208,6 +353,7 @@ function validateDebugAndHealthBoundaries() {
   assert(isHealthyStatus(399), 'health status 399 was rejected');
   assert(!isHealthyStatus(199), 'health status 199 was accepted');
   assert(!isHealthyStatus(400), 'health status 400 was accepted');
+  assert(!isHealthyStatus('200') && !isHealthyStatus(200.5), 'invalid health status was accepted');
 
   for (const [option, values] of [
     ['retries', [0, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1, '1']],
@@ -258,7 +404,7 @@ function validateAuthState() {
   const throwValue = (value) => () => {
     throw value;
   };
-  for (const token of [' ', 'token value']) {
+  for (const token of [' ', 'token value', 'token\x00']) {
     assertError(
       () => preAuthenticateUsers({}, [validUser], () => ({ token })),
       'all 1 authentication attempts failed'
@@ -277,6 +423,99 @@ function validateAuthState() {
     'all 1 authentication attempts failed'
   );
   assert(preserved.message.indexOf('auth detail') !== -1, 'pre-auth error detail was lost');
+  const redacted = assertError(
+    () => preAuthenticateUsers({}, [validUser], throwValue(validUser.password)),
+    'all 1 authentication attempts failed'
+  );
+  assert(!redacted.message.includes(validUser.password), 'pre-auth exposed a password');
+  const urlNetErr = assertError(
+    () =>
+      preAuthenticateUsers(
+        {},
+        [{ username: 'u', password: 'p@ss word' }],
+        throwValue(new Error('Post "https://auth.internal/login?k=1": dial tcp: refused'))
+      ),
+    'all 1 authentication attempts failed'
+  );
+  assert(
+    urlNetErr.message.includes('https://auth.internal/login') &&
+      urlNetErr.message.includes('refused') &&
+      !urlNetErr.message.includes('k=1'),
+    'safe URL network error was over-redacted or leaked query'
+  );
+  for (const [password, representation] of [
+    ['p@ss word', 'p%40ss%20word'],
+    ['p/ss word', 'p%2fss+word'],
+    ["p'ass(1)!", 'p%27ass%281%29%21'],
+    ['p"ss\\w', 'p\\"ss\\\\w'],
+    ['abc.def?1', 'abc.def?1'],
+    ['abc.def#2', 'abc.def#2'],
+    ['abcdef~gh*', 'abcdef%7Egh*'],
+    ["x ~!'()*", 'x+%7e%21%27%28%29*'],
+  ]) {
+    const err = assertError(
+      () =>
+        preAuthenticateUsers(
+          {},
+          [{ username: 'u', password }],
+          throwValue('failed with ' + representation)
+        ),
+      'all 1 authentication attempts failed'
+    );
+    assert(err.message.endsWith('[REDACTED]'), 'pre-auth error exposed password details');
+  }
+  const urlWithPwdErr = assertError(
+    () =>
+      preAuthenticateUsers(
+        {},
+        [{ username: 'u', password: 'p@ssword123' }],
+        throwValue(new Error('Post "https://u:p@ssword123@auth.internal/login": dial tcp: refused'))
+      ),
+    'all 1 authentication attempts failed'
+  );
+  assert(
+    urlWithPwdErr.message.includes('https://auth.internal/login') &&
+      urlWithPwdErr.message.includes('refused') &&
+      !urlWithPwdErr.message.includes('p@ssword123'),
+    'sanitized URL error lost diagnostic context or leaked password'
+  );
+  const basicAuthErr = assertError(
+    () => preAuthenticateUsers({}, [validUser], throwValue('header Basic dXNlcjpwYXNz')),
+    'all 1 authentication attempts failed'
+  );
+  assert(basicAuthErr.message.includes('[REDACTED]'), 'Basic auth header was not redacted');
+
+  const sourceCookies = { sid: [{ name: 'sid', value: 'orig', path: '/' }] };
+  const copiedSessions = preAuthenticateUsers(
+    {},
+    [{ username: 'cookie-iso', password: 'secret' }],
+    () => ({ token: 'tok', cookies: sourceCookies })
+  );
+  sourceCookies.sid[0].value = 'mutated';
+  assert(copiedSessions['cookie-iso'].cookies.sid[0].value === 'orig', 'copyCookies shared mutable cookie');
+  const badCookiesSessions = preAuthenticateUsers(
+    {},
+    [
+      { username: 'str-cookie', password: 'secret' },
+      { username: 'arr-cookie', password: 'secret' },
+    ],
+    (u) => ({ token: 'tok', cookies: u === 'str-cookie' ? 'a=1' : [] })
+  );
+  assert(
+    badCookiesSessions['str-cookie'].cookies === null && badCookiesSessions['arr-cookie'].cookies === null,
+    'non-map cookies were not normalized to null'
+  );
+
+  const directSetup = preAuthenticateUsers({}, [{ username: 'inv-user', password: 'secret' }], () => ({ token: 'tok-1' }));
+  assert(getValidSession('inv-user', directSetup, {}, () => null, 'secret')?.token === 'tok-1', 'setup session unavailable');
+  invalidateSession('inv-user', {});
+  assert(getValidSession('inv-user', directSetup, {}, () => null, 'secret') === null, 'invalidateSession did not block setup fallback');
+  assert(getValidSession(['inv-user'], directSetup, {}, () => null, 'secret') === null, 'array username bypassed invalidateSession');
+  assert(getValidSession(123, null, {}, () => ({ token: 'num-tok' }), 'secret')?.token === 'num-tok', 'numeric username failed');
+  assert(getValidSession('123', null, {}, () => null, 'secret') === null, 'non-string username collided with string key');
+  assert(getValidSession(BigInt(1), null, {}, () => ({ token: 'big-tok' }), 'secret')?.token === 'big-tok', 'BigInt username failed');
+  assert(getValidSession(NaN, null, {}, () => ({ token: 'nan-tok' }), 'secret')?.token === 'nan-tok', 'NaN username failed');
+  assert(getValidSession(Infinity, null, {}, () => null, 'secret') === null, 'Infinity username collided with NaN');
 
   const now = Date.now();
   const resolve = (username, setup, authorize) =>
@@ -357,6 +596,7 @@ function validateAuthState() {
     'auth refresh was not cached'
   );
 
+  assert(resolve(validUser.username, partial, throwValue(null)) === partial.valid, 'missing setup session');
   for (const [res, authorize, message] of [
     [null, () => ({ token: 'unused' }), 'null response was not ignored'],
     [{ status: 401 }, () => null, 'null refresh result was accepted'],
@@ -364,19 +604,22 @@ function validateAuthState() {
     [{ status: 401 }, throwValue(undefined), 'undefined refresh error escaped'],
     [{ status: 500 }, () => ({ token: 'unused' }), 'non-auth response triggered refresh'],
   ]) {
-    assert(handleAuthError(res, 'user', 'secret', {}, authorize) === null, message);
+    assert(handleAuthError(res, validUser.username, validUser.password, {}, authorize) === null, message);
+    if (res && [401, 403].includes(res.status)) {
+      assert(resolve(validUser.username, partial, authorize) === null, 'rejected session reused');
+    }
   }
 
   const publicHeaders = getBaseHeaders();
   assert(publicHeaders.Authorization === undefined, 'missing token emitted Authorization');
   assert(getBaseHeaders('token').Authorization === 'Bearer token', 'valid token changed');
-  for (const token of ['', ' ', 'token value', null, 1]) {
+  for (const token of ['', ' ', 'token value', 'token\x00', 'token\x7f', 'tok\x80en', 'токен', null, 1]) {
     assertError(() => getBaseHeaders(token), 'token');
   }
 }
 
 function withProfileEnv(values, callback) {
-  const names = ['VUS', 'ITERATIONS', 'DURATION'];
+  const names = ['VUS', 'ITERATIONS', 'DURATION', 'PROFILE', 'ENV', 'BASE_URL', 'AUTH_URL'];
   const previous = {};
 
   for (const name of names) {
@@ -412,6 +655,63 @@ function assertInvalidProfile(name, value) {
 }
 
 function validateProfiles() {
+  for (const name of ['constructor', 'toString', '__proto__', '']) {
+    withProfileEnv({ ENV: name, PROFILE: name }, () => {
+      assertError(getEnvironment, 'Unknown environment');
+      assertError(getK6OptionsWithEnv, 'Unknown profile');
+    });
+  }
+  for (const name of ['BASE_URL', 'AUTH_URL']) {
+    for (const value of [
+      '',
+      'host',
+      'https://h?x',
+      'https://h#x',
+      'https://u:p@h',
+      'http://h:65536',
+      'https://h/\x00',
+      'https://h/\x7f',
+      'https://[not-ipv6!]/api',
+      'https://[:]/api',
+      'https://[:::]/api',
+      'https://[1:2:3]/api',
+      'https://[::1::2]/api',
+      'https://foo"bar/api',
+      'https://foo|bar',
+      'http://foo{bar}',
+      'https://foo}bar',
+      'https://foo^bar/',
+      'https://example.com../api',
+      'https://api-.example.internal/api',
+      'https://api.-dev.internal/api',
+      'https://site/%zz',
+    ]) {
+      withProfileEnv({ [name]: value }, () => assertError(getEnvironment, name));
+    }
+  }
+  for (const badTarget of [
+    undefined,
+    null,
+    '',
+    '   ',
+    123,
+    'https://example.com',
+    'https://example.com..',
+    'https://example.com?x=1',
+    'https://example.com#x',
+    'https://dev.api.example.com',
+    'https://user@example.com',
+  ]) {
+    assertError(() => requireTarget('BASE_URL', badTarget), 'BASE_URL');
+  }
+  requireTarget('BASE_URL', 'https://api.internal.local');
+  withProfileEnv({ BASE_URL: 'http://[::1]:8080/prefix/' }, () => {
+    assert(getEnvironment().baseUrl === 'http://[::1]:8080/prefix', 'base URL prefix changed');
+  });
+  getK6OptionsWithEnv('stress').stages[0].target = 1;
+  getK6OptionsWithEnv('constantRate').scenarios.constant_request_rate.rate = 1;
+  assert(getK6OptionsWithEnv('stress').stages[0].target === 10, 'mutated shared stages');
+  assert(getK6OptionsWithEnv('constantRate').scenarios.constant_request_rate.rate === 10, 'mutated shared scenarios');
   withProfileEnv({ VUS: '1', ITERATIONS: '1' }, () => {
     const profile = getK6OptionsWithEnv('smoke');
     assert(profile.vus === 1 && profile.iterations === 1, 'minimum integer boundary was rejected');
@@ -437,12 +737,25 @@ function validateProfiles() {
     }
   }
 
-  for (const value of ['1m30s', '500ms', '1.5m']) {
+  for (const value of ['1m30s', '500ms', '1.5m', '1d1h', '106751d23h46m46.854775807s']) {
     withProfileEnv({ DURATION: value }, () => {
       assert(getK6OptionsWithEnv('smoke').duration === value, `DURATION=${value} was normalized`);
     });
   }
-  for (const value of ['0s', '0m0s', '00.00s', '', '30sec']) {
+  for (const value of [
+    '0s',
+    '0m0s',
+    '00.00s',
+    '0.0000001ms',
+    '',
+    '30sec',
+    '1.5d',
+    '1h1d',
+    '214000d',
+    '106751d23h46m46.854775807999999999s',
+    '106751d23h46m46.854775808s',
+    '106751d23h47m16.854775807s',
+  ]) {
     assertInvalidProfile('DURATION', value);
   }
 
@@ -499,12 +812,15 @@ function validateArtifacts(files, expectedScenarios) {
 
   const resultUuids = {};
   const resultNames = {};
+  const selectors = new Set();
   for (const key of resultKeys) {
     const result = json[key];
     const uuid = result.uuid;
     assert(typeof uuid === 'string' && uuid.length > 0, `missing result UUID: ${key}`);
     assert(!resultUuids[uuid], `duplicate result UUID: ${uuid}`);
     assert(!resultNames[result.name], `duplicate result name: ${result.name}`);
+    assert(result.fullName && !selectors.has(result.fullName), `invalid fullName: ${result.fullName}`);
+    selectors.add(result.fullName);
     resultUuids[uuid] = true;
     resultNames[result.name] = true;
   }
@@ -552,6 +868,7 @@ function validateInvalidSummaries() {
     [syntheticData, null, 'config'],
     [syntheticData, validConfig({ reportName: ' ' }), 'config.reportName'],
     [syntheticData, validConfig({ env: 1 }), 'config.env'],
+    [syntheticData, validConfig({ requireScenarioChecks: 1 }), 'config.requireScenarioChecks'],
     [syntheticData, validConfig({ scenarios: [] }), 'config.scenarios'],
     [syntheticData, validConfig({ scenarios: [null] }), 'config.scenarios[0]'],
     [syntheticData, validConfig({ scenarios: [{ name: 'invalid', suite: 'Self-check' }] }), 'config.scenarios[0].name'],
@@ -607,6 +924,7 @@ function validateSummaryArtifacts() {
   const first = generateSummary(syntheticData, unsafeConfig);
   const second = generateSummary(syntheticData, unsafeConfig);
   const firstHtmlKey = htmlKey(first);
+  assert(first[firstHtmlKey].includes('&lt;Report&gt;'), 'HTML title was not escaped');
   const basename = firstHtmlKey.slice('reports/'.length);
   assert(/^[A-Za-z0-9_-]+\.html$/.test(basename), `unsafe HTML basename: ${basename}`);
   assert(basename.length <= 255, `HTML basename is too long: ${basename.length}`);
@@ -634,10 +952,46 @@ function validateSummaryArtifacts() {
   });
   const failed = generateSummary(Object.assign({}, syntheticData, { metrics }), validConfig());
   const html = failed[htmlKey(failed)];
+  assert(html.indexOf('<meta charset="utf-8">') !== -1, 'fallback HTML is missing utf-8 charset');
   assert(html.indexOf('<script>') === -1, 'reporter markup was not escaped');
   assert(html.indexOf('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;boom&#39;') !== -1, 'escaped reporter message is missing');
   assert(container(failed).befores[0].status === 'broken', 'failed HTML fixture is not broken');
   validateArtifacts(failed, scenarios);
+
+  const nullOptsHtml = htmlReport(
+    {
+      metrics: {
+        http_req_duration: { values: { avg: NaN, 'p(90)': Infinity, 'p(95)': -Infinity } },
+        http_reqs: { values: { count: Infinity } },
+      },
+    },
+    null
+  );
+  assert(
+    nullOptsHtml.includes('k6 Load Test Report') &&
+      !nullOptsHtml.includes('NaN') &&
+      !nullOptsHtml.includes('Infinity'),
+    'htmlReport failed on null opts or non-finite numbers'
+  );
+  const sparseSummary = generateSummary(
+    {
+      state: { testRunDurationMs: 1e20 },
+      metrics: {
+        brokenMetric: null,
+        iterations: { type: 'counter', values: { count: 1 } },
+        checks: { type: 'rate', values: { rate: null, passes: 1, fails: 0 } },
+        'checks{empty:true}': { type: 'rate', values: { rate: 0 } },
+      },
+      root_group: {
+        checks: [null, { name: 123 }, { name: 'GET /api/ok: status 200', passes: 1, fails: 0 }],
+        groups: [null, { checks: {}, groups: {} }],
+      },
+    },
+    validConfig()
+  );
+  assertAllResultsStatus(sparseSummary, 'passed');
+  const sparseResult = results(sparseSummary)[scenarios[0].name];
+  assert(sparseResult.start >= 0 && sparseResult.start <= sparseResult.stop, 'duration produced invalid start timestamp');
 }
 
 function validateStatusBoundaries() {
@@ -687,13 +1041,31 @@ function validateRuntimeSummary(data, files) {
   validateGateSummary(data, files);
 
   const byName = results(files);
-  if (selfcheckCase === 'prefix-isolation') {
+  if (selfcheckCase === 'no-checks' || selfcheckCase === 'no-checks-no-threshold') {
+    assertAllResultsStatus(files, 'broken');
+  } else if (selfcheckCase === 'missing-check') {
+    assert(byName[scenarios[0].name].status === 'passed', 'empty submetric failed a measured scenario');
+    assert(byName[missingScenarios[1].name].status === 'broken', 'unmeasured scenario is not broken');
+    assertAllResultsStatus(generateSummary(data, validConfig({ scenarios: missingScenarios })), 'passed');
+  } else if (checkIsolation) {
+    for (const [metric, expressions] of Object.entries(thresholds[selfcheckCase])) {
+      for (const expr of expressions) {
+        assert(data.metrics[metric]?.thresholds?.[expr]?.ok === false, `expected failed ${metric} threshold ${expr}`);
+      }
+    }
+    assert(byName[prefixScenarios[0].name].status === 'passed', 'checks threshold failed a passing scenario');
+    assert(byName[prefixScenarios[1].name].status === 'failed', 'failed scenario was not detected');
+    assert(byName[prefixScenarios[2].name].status === 'passed', 'checks threshold failed a passing sibling');
+  } else if (selfcheckCase === 'prefix-isolation') {
     assert(byName[prefixScenarios[0].name].status === 'passed', 'exact prefix scenario did not pass');
     assert(byName[prefixScenarios[1].name].status === 'failed', 'longer prefix scenario did not fail');
     assert(byName[prefixScenarios[2].name].status === 'failed', 'colon prefix scenario did not fail');
   } else if (
     selfcheckCase === 'failed-check' ||
     selfcheckCase === 'failed-threshold' ||
+    selfcheckCase === 'failed-check-threshold' ||
+    selfcheckCase === 'mixed-failures' ||
+    selfcheckCase === 'checks-threshold-with-fails' ||
     selfcheckCase === 'auth-refresh-failure'
   ) {
     assertAllResultsStatus(files, 'failed');
@@ -732,6 +1104,10 @@ function validateVuBoundaries(data) {
     prototypeSession.token === 'prototype-token' && refreshCalls === 0,
     '__proto__ setup session triggered refresh'
   );
+  const other = getValidSession('__proto__', null, { name: 'other' }, () => null, 'secret');
+  assert(other === null, 'session reused across environments');
+  const foreign = getValidSession('__proto__', data.prototypeSessions, { name: 'other' }, () => null, 'secret');
+  assert(foreign === null, 'setup session reused across environments');
 
   const jar = http.cookieJar();
   const future = Date.now() + 60 * 60 * 1000;
@@ -851,6 +1227,32 @@ function validateVuBoundaries(data) {
   );
   assert(!publicCookies['max-age'], 'negative max_age did not delete cookie');
   assert(!publicCookies['numeric-expiry'], 'numeric past expiry did not delete cookie');
+  const isolated = new http.CookieJar();
+  isolated.set('https://login.example.test/', 'nearlyExpired', 'old', { path: '/' });
+  applySessionCookies(
+    {
+      createdAt: Date.now() - 2250,
+      cookies: {
+        expired: [{ value: 'past', max_age: 1, path: '/' }],
+        nearlyExpired: [{ value: 'last-fraction', max_age: 3, expires: future, path: '/' }],
+        active: [{ value: 'active', max_age: 60, path: '/' }],
+        negInf: [{ value: 'gone', max_age: -Infinity, path: '/' }],
+        subSecond: [{ value: 'sub', max_age: 0.5, path: '/' }],
+        hugeMaxAge: [{ value: 'huge', max_age: 1e20, path: '/' }],
+        hostOnly: [{ value: 'local', domain: '', path: '', max_age: 0, expires: 0 }],
+        infMaxAge: [{ value: 'inf', path: '/', max_age: Infinity }],
+      },
+    },
+    isolated,
+    'https://login.example.test/login'
+  );
+  const login = isolated.cookiesForURL('https://login.example.test/');
+  assert(!login.nearlyExpired && login.active, 'cookie transfer extended a fractional Max-Age');
+  assert(
+    login.hostOnly && login.infMaxAge && login.hugeMaxAge && !login.expired && !login.negInf && !login.subSecond,
+    'cookie origin or Max-Age was lost'
+  );
+  assert(!isolated.cookiesForURL('https://api.example.test/').hostOnly, 'host-only cookie escaped');
 }
 
 export default function (data) {
@@ -858,13 +1260,22 @@ export default function (data) {
   thresholdMetric.add(selfcheckCase === 'failed-threshold' ? 2 : 0);
   validateVuBoundaries(data);
 
+  if (selfcheckCase === 'no-checks' || selfcheckCase === 'no-checks-no-threshold') return;
   if (selfcheckCase === 'prefix-isolation') {
     check(true, { 'GET /api/data: status 200': (value) => value });
     check(false, { 'GET /api/data/extra: deliberate failure': (value) => value });
     check(false, { 'GET /api/data:archive: deliberate failure': (value) => value });
-  } else if (selfcheckCase === 'failed-threshold') {
+  } else if (checkIsolation || selfcheckCase === 'checks-threshold-with-fails') {
     check(true, { 'GET /api/data: status 200': (value) => value });
-    check(true, { 'GET /api/data/extra: status 200': (value) => value });
+    if (selfcheckCase === 'checks-threshold-with-fails') {
+      check(true, { 'GET /api/data/extra: status 200': (value) => value }, { route: 'extra' });
+      check(true, { 'GET /api/data/extra: body valid': (value) => value }, { route: 'extra' });
+    }
+    check(false, { 'GET /api/data/extra: deliberate failure': (value) => value }, { route: 'extra' });
+    check(true, { 'GET /api/data:archive: status 200': (value) => value });
+  } else if (selfcheckCase === 'failed-threshold' || selfcheckCase === 'mixed-failures') {
+    check(selfcheckCase === 'failed-threshold', { 'GET /api/data: status 200': (value) => value });
+    check(true, { 'GET /api/data/extra: status 200': (value) => value }, { route: 'extra' });
     check(true, { 'GET /api/data:archive: status 200': (value) => value });
   } else if (selfcheckCase === 'failed-check') {
     check(false, { 'GET /api/unmatched: deliberate failure': (value) => value });
@@ -878,7 +1289,7 @@ export default function (data) {
     );
     check(session, { 'AUTH /session: available': (value) => value !== null });
   } else {
-    check(true, { 'GET /api/ok: status 200': (value) => value });
+    group('nested', () => check(true, { 'GET /api/ok: status 200': (value) => value }));
   }
 }
 
@@ -900,6 +1311,7 @@ export function handleSummary(data) {
   const files = generateSummary(data, {
     reportName: 'SelfCheck',
     env: 'local',
+    requireScenarioChecks: selfcheckCase === 'missing-check',
     scenarios: runtimeScenarios,
   });
 

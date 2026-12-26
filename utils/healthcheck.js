@@ -12,6 +12,7 @@
 
 import http from 'k6/http';
 import { sleep } from 'k6';
+import { sanitizeUrls } from './debug-log.js';
 
 /**
  * Проверяет доступность URL с ретраями.
@@ -38,21 +39,21 @@ export function healthcheck(url, opts) {
     throw new Error('healthcheck: invalid timeout');
   }
 
+  const safeUrl = sanitizeUrls(url, true);
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      const res = http.get(url, { timeout: `${timeout}s` });
+      const res = http.get(url, { timeout: `${timeout}s`, throw: true });
       if (isHealthyStatus(res.status)) {
-        console.log(`Healthcheck passed: ${url} (attempt ${attempt})`);
+        console.log(`Healthcheck passed: ${safeUrl} (attempt ${attempt})`);
         return;
       }
-      // status 0 = запрос не дошёл до сервера, k6 кладёт причину в res.error
-      const detail = res.status === 0 ? `error: ${res.error}` : `status ${res.status}`;
       console.warn(
-        `Healthcheck attempt ${attempt}/${retries}: ${url} — ${detail}`
+        `Healthcheck attempt ${attempt}/${retries}: ${safeUrl} — status ${res.status}`
       );
     } catch (e) {
+      const detail = e && e.message !== undefined ? e.message : e;
       console.warn(
-        `Healthcheck attempt ${attempt}/${retries}: ${url} error: ${e.message}`
+        `Healthcheck attempt ${attempt}/${retries}: ${safeUrl} error: ${sanitizeUrls(detail)}`
       );
     }
 
@@ -62,10 +63,10 @@ export function healthcheck(url, opts) {
   }
 
   throw new Error(
-    `Service unavailable after ${retries} retries: ${url}`
+    `Service unavailable after ${retries} attempt${retries === 1 ? '' : 's'}: ${safeUrl}`
   );
 }
 
 export function isHealthyStatus(status) {
-  return status >= 200 && status < 400;
+  return Number.isInteger(status) && status >= 200 && status < 400;
 }

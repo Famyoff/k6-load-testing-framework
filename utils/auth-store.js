@@ -7,28 +7,45 @@
  *
  * Проект реализует только функцию authorize(username, password, env) со специфичной логикой входа.
  * Фреймворк предоставляет всё остальное.
- *
- * Использование:
- *   // В тест-файле:
- *   import { preAuthenticateUsers, getValidSession, handleAuthError } from '../utils/auth-store.js';
- *
- *   // Реализуй свою функцию авторизации:
- *   function authorize(username, password, env) {
- *     const res = http.post(`${env.authUrl}/login`, JSON.stringify({ username, password }));
- *     return { token: res.json('access_token'), cookies: res.cookies };
- *   }
+ * Пример: tests/example-auth.test.js
  */
 
-// Настраиваемые константы
+import { isValidToken } from './base-headers.js';
+import { sanitizeUrls } from './debug-log.js';
+
 const SESSION_LIFETIME_MINUTES = 10;
 const SESSION_REFRESH_THRESHOLD_MINUTES = 6;
 
 // Per-VU кэш сессий (изолирован в каждом VU)
 const vuSessionCache = new Map();
 
+function sessionScope(env) {
+  return JSON.stringify([env?.name, env?.baseUrl, env?.authUrl]);
+}
+
+function sessionState(username, scope) {
+  let byUser = vuSessionCache.get(scope);
+  if (!byUser) {
+    byUser = new Map();
+    vuSessionCache.set(scope, byUser);
+  }
+  let state = byUser.get(username);
+  if (!state) {
+    state = { session: null, allowSetup: true };
+    byUser.set(username, state);
+  }
+  return state;
+}
+
+export function invalidateSession(username, env) {
+  const state = sessionState(username, sessionScope(env));
+  state.session = null;
+  state.allowSetup = false;
+}
+
 /**
  * Преавторизация пользователей в setup().
- * Возвращает объект { username: { token, cookies, createdAt } }.
+ * Возвращает объект { username: { token, cookies, createdAt, scope } }.
  * k6 передаёт результат в каждый VU как аргумент default function(data).
  *
  * @param {object} env - Конфигурация окружения (из getEnvironment())
@@ -40,6 +57,7 @@ export function preAuthenticateUsers(env, users, authorizeFn) {
   validatePreAuthInput(users, authorizeFn);
 
   const sessions = Object.create(null);
+  const scope = sessionScope(env);
   let failCount = 0;
   let lastError = '';
 
@@ -47,12 +65,11 @@ export function preAuthenticateUsers(env, users, authorizeFn) {
     const user = users[i];
     try {
       const result = authorizeFn(user.username, user.password, env);
-      sessions[user.username] = createSession(result);
-      console.log(`Pre-authenticated: ${user.username}`);
+      sessions[user.username] = createSession(result, scope);
     } catch (e) {
       failCount++;
-      lastError = errorMessage(e);
-      console.error(`Failed to pre-authenticate ${user.username}: ${lastError}`);
+      lastError = errorMessage(e, user.password);
+      console.error(`Failed to pre-authenticate users[${i}]: ${lastError}`);
     }
   }
 
@@ -80,53 +97,70 @@ export function preAuthenticateUsers(env, users, authorizeFn) {
  */
 export function getValidSession(username, setupSessions, env, authorizeFn, password) {
   validateAuthorizeFn(authorizeFn);
-  setupSessions = setupSessions || {};
-
-  // Проверяем per-VU кэш (пропускаем пустые fallback-сессии)
-  const cached = vuSessionCache.get(username);
+  const scope = sessionScope(env);
+  const state = sessionState(username, scope);
+  const cached = state.session;
   if (isValidSession(cached) && !isSessionExpiring(cached.createdAt)) {
     return cached;
   }
 
-  // Проверяем сессию из setup() (пропускаем жёстко истёкшие)
-  const setupSession = Object.prototype.hasOwnProperty.call(setupSessions, username)
-    ? setupSessions[username]
-    : null;
+  const candidate =
+    typeof username === 'string' &&
+    state.allowSetup &&
+    setupSessions &&
+    Object.prototype.hasOwnProperty.call(setupSessions, username)
+      ? setupSessions[username]
+      : null;
+  const setupSession = candidate?.scope === undefined || candidate.scope === scope ? candidate : null;
   if (isValidSession(setupSession) && !isSessionExpiring(setupSession.createdAt)) {
-    vuSessionCache.set(username, setupSession);
+    state.session = setupSession;
     return setupSession;
   }
 
   // Refresh
   try {
     const result = authorizeFn(username, password, env);
-    const newSession = createSession(result);
-    vuSessionCache.set(username, newSession);
-    return newSession;
+    state.session = createSession(result, scope);
+    return state.session;
   } catch (e) {
-    console.error(`Session refresh failed for ${username}: ${errorMessage(e)}`);
+    console.error(`Session refresh failed: ${errorMessage(e, password)}`);
     if (isValidSession(cached) && !isSessionExpired(cached.createdAt)) return cached;
     if (isValidSession(setupSession) && !isSessionExpired(setupSession.createdAt)) {
-      vuSessionCache.set(username, setupSession);
+      state.session = setupSession;
       return setupSession;
     }
-    console.warn(`No valid session for ${username}.`);
     return null;
   }
 }
 
-export function applySessionCookies(session, jar, baseUrl) {
-  if (!session || !session.cookies) return;
+const MAX_COOKIE_AGE = 2147483647;
+
+export function applySessionCookies(session, jar, sourceUrl) {
+  if (!session || !session.cookies || !jar || typeof sourceUrl !== 'string' || !sourceUrl) return;
 
   for (const name of Object.keys(session.cookies)) {
     const cookies = session.cookies[name];
     if (!Array.isArray(cookies)) continue;
 
     for (const cookie of cookies) {
-      if (!cookie || cookie.value === undefined) continue;
+      if (!cookie || cookie.value === undefined || cookie.value === null) continue;
       const options = {};
-      for (const field of ['domain', 'path', 'max_age', 'secure', 'http_only']) {
+      for (const field of ['domain', 'path', 'secure', 'http_only']) {
         if (cookie[field] !== undefined) options[field] = cookie[field];
+      }
+      if (cookie.max_age === -Infinity) {
+        options.max_age = -1;
+      } else if (typeof cookie.max_age === 'number' && Number.isFinite(cookie.max_age)) {
+        if (cookie.max_age > 0) {
+          const wholeMaxAge = Math.min(Math.floor(cookie.max_age), MAX_COOKIE_AGE);
+          const ageMs = Number.isFinite(session.createdAt) ? Math.max(0, Date.now() - session.createdAt) : 0;
+          const remaining = Math.floor((wholeMaxAge * 1000 - ageMs) / 1000);
+          options.max_age = remaining > 0 ? remaining : -1;
+        } else if (cookie.max_age < 0) {
+          options.max_age = Math.max(Math.floor(cookie.max_age), -MAX_COOKIE_AGE);
+        } else {
+          options.max_age = 0;
+        }
       }
       if (
         (typeof cookie.expires === 'number' && cookie.expires > 0) ||
@@ -138,7 +172,7 @@ export function applySessionCookies(session, jar, baseUrl) {
           options.expires = expires.toUTCString();
         }
       }
-      jar.set(baseUrl, cookie.name || name, cookie.value, options);
+      jar.set(sourceUrl, cookie.name || name, String(cookie.value), options);
     }
   }
 }
@@ -160,15 +194,8 @@ export function handleAuthError(res, username, password, env, authorizeFn) {
     return null;
   }
 
-  try {
-    const result = authorizeFn(username, password, env);
-    const newSession = createSession(result);
-    vuSessionCache.set(username, newSession);
-    return newSession;
-  } catch (e) {
-    console.error(`Auth refresh failed for ${username}: ${errorMessage(e)}`);
-    return null;
-  }
+  invalidateSession(username, env);
+  return getValidSession(username, null, env, authorizeFn, password);
 }
 
 function validatePreAuthInput(users, authorizeFn) {
@@ -177,7 +204,7 @@ function validatePreAuthInput(users, authorizeFn) {
   }
   validateAuthorizeFn(authorizeFn);
 
-  const usernames = [];
+  const usernames = new Set();
   for (let i = 0; i < users.length; i++) {
     const user = users[i];
     if (!user || typeof user !== 'object') {
@@ -188,22 +215,35 @@ function validatePreAuthInput(users, authorizeFn) {
         throw new Error(`preAuthenticateUsers: invalid users[${i}].${field}`);
       }
     }
-    if (usernames.indexOf(user.username) !== -1) {
+    if (usernames.has(user.username)) {
       throw new Error(`preAuthenticateUsers: duplicate users[${i}].username`);
     }
-    usernames.push(user.username);
+    usernames.add(user.username);
   }
 }
 
-function createSession(result) {
+function createSession(result, scope) {
   if (!result || !isValidToken(result.token)) {
     throw new Error('authorizeFn: invalid result.token');
   }
   return {
     token: result.token,
-    cookies: result.cookies || null,
+    cookies: copyCookies(result.cookies),
     createdAt: Date.now(),
+    scope,
   };
+}
+
+function copyCookies(cookies) {
+  if (!cookies || typeof cookies !== 'object' || Array.isArray(cookies)) return null;
+  const copy = Object.create(null);
+  for (const name of Object.keys(cookies)) {
+    const entries = cookies[name];
+    if (Array.isArray(entries)) {
+      copy[name] = entries.map((cookie) => Object.assign({}, cookie));
+    }
+  }
+  return copy;
 }
 
 function isValidSession(session) {
@@ -222,13 +262,44 @@ function validateAuthorizeFn(authorizeFn) {
   }
 }
 
-function isValidToken(token) {
-  return typeof token === 'string' && token !== '' && !/\s/.test(token);
+function passwordVariants(password) {
+  if (typeof password !== 'string' || !password) return [];
+  const variants = new Set([password]);
+  try {
+    const encoded = encodeURIComponent(password);
+    const escapeChar = (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase();
+    const rfc3986 = encoded.replace(/[!'()*]/g, escapeChar);
+    variants.add(encoded);
+    variants.add(encoded.replace(/%20/g, '+'));
+    variants.add(rfc3986);
+    variants.add(rfc3986.replace(/%20/g, '+'));
+    variants.add(encoded.replace(/[!'()~]/g, escapeChar).replace(/%20/g, '+'));
+  } catch (_) {}
+  try {
+    variants.add(JSON.stringify(password).slice(1, -1));
+  } catch (_) {}
+  return Array.from(variants).sort((a, b) => b.length - a.length);
 }
 
-function errorMessage(value) {
+function normalizeEscapes(text) {
+  return text.replace(/%[0-9a-f]{2}/gi, (escape) => escape.toUpperCase());
+}
+
+function errorMessage(value, password) {
   try {
-    return value && typeof value.message === 'string' ? value.message : String(value);
+    const raw = value && typeof value.message === 'string' ? value.message : String(value);
+    let masked = normalizeEscapes(raw);
+    for (const variant of passwordVariants(password)) {
+      masked = masked.split(normalizeEscapes(variant)).join('[REDACTED]');
+    }
+    const sanitized = sanitizeUrls(masked);
+    if (
+      sanitized.includes('[REDACTED]') ||
+      /password|secret|api[-_]?key|token["']?\s*[=:]|(?:bearer|basic)\s|cookie|authorization/i.test(sanitized)
+    ) {
+      return '[REDACTED]';
+    }
+    return sanitized;
   } catch (_) {
     return 'unknown error';
   }

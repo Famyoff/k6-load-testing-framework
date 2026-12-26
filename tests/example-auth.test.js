@@ -10,14 +10,14 @@
  * - Allure отчётность с несколькими тест-кейсами
  *
  * Запуск:
- *   k6 run --env ENV=dev --env PROFILE=load tests/example-auth.test.js
- *   k6 run --env ENV=test --env PROFILE=stress --env DEBUG=true tests/example-auth.test.js
+ *   Задай BASE_URL, AUTH_URL и USERS_FILE, затем выполни
+ *   k6 run --env PROFILE=smoke tests/example-auth.test.js
  */
 
 import http from 'k6/http';
 import { check, group } from 'k6';
 import { SharedArray } from 'k6/data';
-import { getEnvironment } from '../config/environments.js';
+import { getEnvironment, requireTarget } from '../config/environments.js';
 import { getK6OptionsWithEnv } from '../config/profiles.js';
 import { checkResponse } from '../utils/check-response.js';
 import { getBaseHeaders } from '../utils/base-headers.js';
@@ -27,38 +27,52 @@ import {
   preAuthenticateUsers,
   getValidSession,
   handleAuthError,
+  invalidateSession,
 } from '../utils/auth-store.js';
 import { generateSummary } from '../utils/handle-summary.js';
 
 // --- Конфигурация ---
 
 const env = getEnvironment();
+const users = new SharedArray('users', function () {
+  return JSON.parse(open(__ENV.USERS_FILE ?? '../data/users.json'));
+});
+const loginTimeout = 10;
+const health = { retries: 3, interval: 5, timeout: 10 };
+const healthBudget = health.retries * health.timeout + (health.retries - 1) * health.interval;
 
 export const options = Object.assign(getK6OptionsWithEnv(), {
+  setupTimeout: `${healthBudget + users.length * loginTimeout + 10}s`,
   // Проектные thresholds добавь из ТЗ; checks остаётся обязательным gate.
   thresholds: {
     checks: ['rate==1'],
+    iterations: ['count>0'],
     // http_req_duration: ['p(95)<500'],
     // http_req_failed: ['rate<0.01'],
   },
 });
 
-// Тестовые данные через SharedArray (загружается один раз, шарится между VU)
-const users = new SharedArray('users', function () {
-  return JSON.parse(open('../data/users.json'));
-});
-
 // --- Функция авторизации (реализуй под свой проект) ---
+
+function loginUrl(envConfig) {
+  return `${envConfig.authUrl}/api/v1/login`;
+}
 
 function authorize(username, password, envConfig) {
   const res = http.post(
-    `${envConfig.authUrl}/api/v1/login`,
-    JSON.stringify({ username: username, password: password }),
-    { headers: { 'Content-Type': 'application/json' } }
+    loginUrl(envConfig),
+    JSON.stringify({ username, password }),
+    {
+      headers: getBaseHeaders(),
+      jar: new http.CookieJar(),
+      redirects: 0,
+      timeout: `${loginTimeout}s`,
+      responseType: 'text',
+    }
   );
 
   if (res.status !== 200) {
-    throw new Error(`Auth failed for ${username}: status ${res.status}`);
+    throw new Error(`Login failed with status ${res.status}`);
   }
 
   return {
@@ -70,20 +84,32 @@ function authorize(username, password, envConfig) {
 // --- Lifecycle ---
 
 export function setup() {
-  if (users.length === 0) {
-    throw new Error('data/users.json is empty. Add at least one user.');
+  if (!users.length || users.some((user) => user?.password === 'changeme')) {
+    throw new Error('Set USERS_FILE to a non-empty file with test credentials. Placeholder passwords are forbidden.');
   }
+  requireTarget('BASE_URL', env.baseUrl);
+  requireTarget('AUTH_URL', env.authUrl);
 
-  // Проверка доступности сервиса перед стартом
-  healthcheck(`${env.baseUrl}/api/v1/health`);
-
-  // Преавторизация всех тестовых пользователей
-  const sessions = preAuthenticateUsers(env, users, authorize);
-
-  return { sessions: sessions };
+  healthcheck(`${env.baseUrl}/api/v1/health`, health);
+  return { sessions: preAuthenticateUsers(env, users, authorize) };
 }
 
 export default function (data) {
+  try {
+    runIteration(data);
+  } catch (error) {
+    check(false, { 'AUTH /iteration: completed': (ok) => ok });
+    throw error;
+  }
+}
+
+function sessionJar(session) {
+  const jar = new http.CookieJar();
+  applySessionCookies(session, jar, loginUrl(env));
+  return jar;
+}
+
+function runIteration(data) {
   // Выбираем пользователя для текущего VU (распределение round-robin)
   const userIndex = (__VU - 1) % users.length;
   const user = users[userIndex];
@@ -91,58 +117,48 @@ export default function (data) {
     user.username, data.sessions, env, authorize, user.password
   );
   if (!check(session, { 'AUTH /session: available': (value) => value !== null })) return;
-  applySessionCookies(session, http.cookieJar(), env.baseUrl);
+  let jar = sessionJar(session);
 
-  /**
-   * Вспомогательная функция: обработка 401/403 с обновлением текущей сессии.
-   * Возвращает true, если сессия обновлена.
-   */
-  function refreshSession(res) {
-    if (res.status === 401 || res.status === 403) {
-      const newSession = handleAuthError(res, user.username, user.password, env, authorize);
-      if (newSession) {
-        session = newSession;
-        applySessionCookies(session, http.cookieJar(), env.baseUrl);
-        return true;
-      }
-    }
-    return false;
-  }
-
-  // --- Сценарий: получение данных ---
-  group('Получение данных', function () {
-    let headers = getBaseHeaders(session.token, { withContentType: false });
-    const res = http.get(`${env.baseUrl}/api/v1/data`, {
-      headers: headers,
+  function getData() {
+    return http.get(`${env.baseUrl}/api/v1/data`, {
+      headers: getBaseHeaders(session.token, { withContentType: false }),
+      jar,
+      redirects: 0,
       tags: {
         name: 'GET /api/v1/data',
         endpoint: '/api/v1/data',
       },
     });
+  }
 
-    // Обработка ошибки авторизации
-    if (refreshSession(res)) {
-      const retryHeaders = getBaseHeaders(session.token, { withContentType: false });
-      const retryRes = http.get(`${env.baseUrl}/api/v1/data`, {
-        headers: retryHeaders,
-        tags: { name: 'GET /api/v1/data', endpoint: '/api/v1/data' },
-      });
-      checkResponse(retryRes, 200, 'GET /api/v1/data');
-    } else {
-      checkResponse(res, 200, 'GET /api/v1/data');
+  group('Получение данных', function () {
+    let res = getData();
+    if (res.status === 401 || res.status === 403) {
+      session = handleAuthError(res, user.username, user.password, env, authorize);
+      if (session) {
+        jar = sessionJar(session);
+        res = getData();
+        if (res.status === 401 || res.status === 403) {
+          invalidateSession(user.username, env);
+          session = null;
+        }
+      }
     }
+    checkResponse(res, 200, 'GET /api/v1/data');
   });
+  if (!session) return;
 
   // --- Сценарий: создание записи ---
   group('Создание записи', function () {
-    let headers = getBaseHeaders(session.token);
     const payload = JSON.stringify({
       name: 'Test Record',
       timestamp: new Date().toISOString(),
     });
 
     const res = http.post(`${env.baseUrl}/api/v1/records`, payload, {
-      headers: headers,
+      headers: getBaseHeaders(session.token),
+      jar,
+      redirects: 0,
       tags: {
         name: 'POST /api/v1/records',
         endpoint: '/api/v1/records',
@@ -150,7 +166,11 @@ export default function (data) {
     });
 
     checkResponse(res, 201, 'POST /api/v1/records');
-    refreshSession(res);
+    // POST не повторяем без стабильного idempotency key, созданного до первого запроса.
+    // При 401/403 отзываем сессию, чтобы следующая итерация обновила её лениво.
+    if (res.status === 401 || res.status === 403) {
+      invalidateSession(user.username, env);
+    }
   });
 }
 
@@ -160,14 +180,15 @@ export function handleSummary(data) {
   return generateSummary(data, {
     reportName: 'Example Auth Test',
     env: env.name,
+    requireScenarioChecks: true,
     scenarios: [
       {
-        name: 'GET /api/v1/data \u2014 \u041F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435 \u0434\u0430\u043D\u043D\u044B\u0445',
+        name: 'GET /api/v1/data — Получение данных',
         suite: 'API Tests',
         subSuite: 'data',
       },
       {
-        name: 'POST /api/v1/records \u2014 \u0421\u043E\u0437\u0434\u0430\u043D\u0438\u0435 \u0437\u0430\u043F\u0438\u0441\u0438',
+        name: 'POST /api/v1/records — Создание записи',
         suite: 'API Tests',
         subSuite: 'records',
       },

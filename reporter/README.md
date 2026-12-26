@@ -1,15 +1,9 @@
-# Минимальный локальный k6 HTML Reporter
+# Локальный HTML-отчёт k6
 
-`k6-reporter.bundle.js` — legacy filename текущей минимальной локальной реализации. Она строит простой HTML из aggregate-метрик k6 и входит в mandatory offline flow. Файл не является full third-party reporter.
+[k6-reporter.bundle.js](k6-reporter.bundle.js) — минимальный ES-модуль, который работает без сети, npm и сборки. Имя файла сохранено для совместимости импортов.
 
-## Использование
+`htmlReport(data)` выводит количество HTTP-запросов, среднюю задержку и перцентили p90 и p95, когда эти метрики есть. [generateSummary()](../utils/handle-summary.js) дополнительно передаёт заголовок, окружение, проверки, итерации, пороги и статусы сценариев. HTTP-метрики общие для всего прогона.
 
-```js
-import { htmlReport } from '../reporter/k6-reporter.bundle.js';
-```
+Один HTML записывается в `reports/` и в виде вложения в `allure-results/`. В блоке `pre[data-container-uuid]` выводятся статусы сценариев. Проверка `tests/verify.py` сверяет их с результатами Allure, а UUID — с контейнером. Блок `pre#k6-gates` содержит метрики и пороги. При ошибке формирования HTML сохраняется страница с экранированным сообщением, а фикстура получает статус `broken`.
 
-Файл импортируется как ES-модуль в k6 runtime без npm, build step и сетевых зависимостей.
-
-## Optional full reporter
-
-Full reporter остаётся отдельным upgrade. При его внедрении рядом с кодом обязательно фиксируются exact upstream release URL, version, SHA-256 и license notice; checksum проверяется до commit. Текущий mandatory flow не требует этого upgrade.
+При переходе на сторонний репортёр зафиксируй версию, URL релиза, SHA-256 и лицензию в репозитории. Сохрани возможность запуска без сетевых импортов.

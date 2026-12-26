@@ -1,8 +1,8 @@
 /**
  * МИНИМАЛЬНЫЙ СТАРТ (без авторизации):
  * 1. Скопируй этот файл в tests/my-test.js
- * 2. Замени BASE_URL и endpoints
- * 3. k6 run --env ENV=dev tests/my-test.js
+ * 2. Замени endpoints (и при необходимости адреса в config/environments.js)
+ * 3. k6 run --env ENV=dev --env BASE_URL=https://your-service.internal tests/my-test.js
  *
  * Нужна авторизация? -> см. example-auth.test.js
  * Другой профиль?    -> --env PROFILE=stress
@@ -11,8 +11,10 @@
  * Debug-логи?        -> --env DEBUG=true
  */
 
+import { check } from 'k6';
+import exec from 'k6/execution';
 import http from 'k6/http';
-import { getEnvironment } from '../config/environments.js';
+import { getEnvironment, requireTarget } from '../config/environments.js';
 import { getK6OptionsWithEnv } from '../config/profiles.js';
 import { checkResponse } from '../utils/check-response.js';
 import { generateSummary } from '../utils/handle-summary.js';
@@ -25,6 +27,7 @@ export const options = Object.assign(getK6OptionsWithEnv(), {
   // Проектные thresholds добавь из ТЗ; checks остаётся обязательным gate.
   thresholds: {
     checks: ['rate==1'],
+    iterations: ['count>0'],
     // Примеры:
     // http_req_duration: ['p(95)<500'],    // 95% запросов быстрее 500ms
     // http_req_failed: ['rate<0.01'],       // Менее 1% ошибок
@@ -33,16 +36,30 @@ export const options = Object.assign(getK6OptionsWithEnv(), {
 
 // --- Сценарий ---
 
-export default function () {
-  // GET-запрос с тегами (соглашение по тегированию)
-  const res = http.get(`${env.baseUrl}/api/v1/health`, {
-    tags: {
-      name: 'GET /api/v1/health',
-      endpoint: '/api/v1/health',
-    },
-  });
+export function setup() {
+  requireTarget('BASE_URL', env.baseUrl);
+}
 
-  checkResponse(res, 200, 'GET /api/v1/health');
+export default function () {
+  if (__ITER === 0) {
+    try {
+      requireTarget('BASE_URL', env.baseUrl);
+    } catch (error) {
+      return exec.test.abort(error.message);
+    }
+  }
+
+  const name = 'GET /api/v1/health';
+  try {
+    const res = http.get(`${env.baseUrl}/api/v1/health`, {
+      redirects: 0,
+      tags: { name, endpoint: '/api/v1/health' },
+    });
+    checkResponse(res, 200, name);
+  } catch (error) {
+    check(false, { [`${name}: completed`]: (ok) => ok });
+    throw error;
+  }
 }
 
 // --- Отчётность ---
@@ -50,6 +67,7 @@ export default function () {
 export function handleSummary(data) {
   return generateSummary(data, {
     reportName: 'Example Simple Test',
+    requireScenarioChecks: true,
     env: env.name,
     scenarios: [
       {
